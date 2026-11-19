@@ -35,9 +35,9 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
 
         var distanceMeters: Double {
             switch self {
-            case .ultraClose: return 48
-            case .tesla: return 65
-            case .overview: return 92
+            case .ultraClose: return 26
+            case .tesla: return 38
+            case .overview: return 55
             }
         }
 
@@ -127,6 +127,7 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
     var egoCoordinate: CLLocationCoordinate2D? { ekf.coordinate }
     var egoPositionENU: SIMD2<Double> { ekf.positionENU }
     var egoHeading: Double { ekf.heading }
+    var distanceTraveledMeters: Double { ekf.distanceTraveled }
     var localFrame: LocalFrame? { ekf.frame }
     var cameraDistanceMeters: Double { zoomPreset.distanceMeters }
     var cameraPitchDegrees: Double { zoomPreset.pitchDegrees }

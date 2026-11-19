@@ -18,8 +18,6 @@ final class CarCopilotKitTests: XCTestCase {
 
     func testMountCalibratorOrientationIndependentYawRate() {
         let cal = MountCalibrator()
-        // Portrait windshield mount: gravity points along -Y (0, -1, 0).
-        // Turning right (clockwise viewed from above) produces negative omega_y in CoreMotion.
         let portrait = cal.ingestDeviceMotion(
             gravity: SIMD3(0, -1, 0),
             rotationRate: SIMD3(0, -0.25, 0),
@@ -27,8 +25,6 @@ final class CarCopilotKitTests: XCTestCase {
         )
         XCTAssertEqual(portrait.yawRateCW, 0.25, accuracy: 1e-4)
 
-        // Landscape-left windshield mount: gravity points along -X (-1, 0, 0).
-        // Turning right produces negative omega_x in CoreMotion.
         let calLandscape = MountCalibrator()
         let landscape = calLandscape.ingestDeviceMotion(
             gravity: SIMD3(-1, 0, 0),
@@ -41,15 +37,15 @@ final class CarCopilotKitTests: XCTestCase {
     func testPoseEKFPredictAndGPSUpdate() {
         let ekf = PoseEKF()
         let start = CLLocationCoordinate2D(latitude: 40.4460, longitude: -3.6910)
-        ekf.reset(origin: start, heading: 0, speed: 10.0) // 10 m/s due North
+        ekf.reset(origin: start, heading: 0, speed: 10.0)
 
         for _ in 0..<60 {
             ekf.predict(dt: 1.0 / 60.0, measuredYawRateCW: 0, forwardAccel: 0)
         }
         XCTAssertEqual(ekf.north, 10.0, accuracy: 0.15)
         XCTAssertEqual(ekf.east, 0.0, accuracy: 0.05)
+        XCTAssertEqual(ekf.distanceTraveled, 10.0, accuracy: 0.15)
 
-        // Apply GPS measurement at 12 m North
         let gpsCoord = ekf.frame!.toGeo(SIMD2(0, 12.0))
         ekf.updateGPS(coordinate: gpsCoord, horizontalAccuracy: 3.0, speedMPS: 10.5, courseDeg: 0)
         XCTAssertGreaterThan(ekf.north, 10.2)
@@ -76,7 +72,7 @@ final class CarCopilotKitTests: XCTestCase {
                 egoPosENU: .zero,
                 egoHeading: 0,
                 speedMPS: 10.0,
-                yawRateCW: 0.15, // turning right
+                yawRateCW: 0.15,
                 actors: [actorInPath]
             )
         }
@@ -84,14 +80,12 @@ final class CarCopilotKitTests: XCTestCase {
         XCTAssertGreaterThan(path.curvature, 0.005)
         XCTAssertGreaterThan(path.roadWheelAngle, 0)
         XCTAssertGreaterThan(path.steeringWheelDegrees, 1.0)
-        // Points curve to the right (+X in local car frame)
         XCTAssertGreaterThan(path.localPoints.last!.x, 1.0)
         XCTAssertNotNil(path.obstacleDistance)
     }
 
     func testMonocularProjector3DPlacement() {
         let projector = MonocularProjector()
-        // Pedestrian centered horizontally, bottom of bounding box below horizon
         let box = CGRect(x: 0.46, y: 0.46, width: 0.08, height: 0.22)
         let pos = projector.projectToCarFrame(
             box: box,
@@ -106,18 +100,31 @@ final class CarCopilotKitTests: XCTestCase {
         XCTAssertLessThan(pos!.y, 25.0)
     }
 
-    func testActorTrackerAssociatesAndEstimatesVelocity() {
+    func testActorTrackerAssociatesAndLocksStaticTrafficLightsAndSigns() {
         let tracker = ActorTracker()
-        let det = CameraDetection(
+        let pedDet = CameraDetection(
             kind: .person,
             confidence: 0.92,
             normalizedTopLeftBox: CGRect(x: 0.5, y: 0.5, width: 0.05, height: 0.15)
         )
-        tracker.update(detections: [(det, SIMD2(2.0, 10.0))], egoHeading: 0, dt: 0.1)
-        XCTAssertEqual(tracker.tracks.count, 1)
-
-        tracker.update(detections: [(det, SIMD2(2.0, 10.5))], egoHeading: 0, dt: 0.1)
+        tracker.update(detections: [(pedDet, SIMD2(2.0, 10.0))], egoHeading: 0, dt: 0.1)
+        tracker.update(detections: [(pedDet, SIMD2(2.0, 10.5))], egoHeading: 0, dt: 0.1)
         XCTAssertEqual(tracker.tracks.count, 1)
         XCTAssertGreaterThan(tracker.tracks[0].velocityENU.y, 0.2)
+
+        // Traffic light anchored at (4.5, 30.0) must NOT drift forward even if re-detected with depth jitter
+        tracker.reset()
+        let tlDet = CameraDetection(
+            kind: .trafficLight(.green),
+            confidence: 0.90,
+            normalizedTopLeftBox: CGRect(x: 0.8, y: 0.3, width: 0.04, height: 0.09)
+        )
+        tracker.update(detections: [(tlDet, SIMD2(4.5, 30.0))], egoHeading: 0, dt: 0.1)
+        tracker.update(detections: [(tlDet, SIMD2(4.5, 30.0))], egoHeading: 0, dt: 0.1)
+        // Re-detection with +6 m monocular depth drift as car moves forward: must stay locked at 30.0 m!
+        tracker.update(detections: [(tlDet, SIMD2(4.5, 36.0))], egoHeading: 0, dt: 0.1)
+        XCTAssertEqual(tracker.tracks.count, 1)
+        XCTAssertEqual(tracker.tracks[0].positionENU.y, 30.0, accuracy: 0.01)
+        XCTAssertEqual(simd_length(tracker.tracks[0].velocityENU), 0.0, accuracy: 1e-5)
     }
 }

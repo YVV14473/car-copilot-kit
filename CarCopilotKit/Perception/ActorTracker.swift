@@ -2,14 +2,22 @@ import Foundation
 import CoreGraphics
 import simd
 
-/// Multi-object 3D tracker in ENU world coordinates with velocity deadband and heading stabilization
-/// so camera rotation jitter never causes tracked vehicles to slide or spin sideways.
+/// Multi-object 3D tracker in ENU world coordinates.
+///
+/// Key static-anchoring guarantee for traffic lights and signs (`kind.isRoadsideSign`):
+/// - Traffic lights and road signs are physical fixtures bolted to the ground (`velocity = 0`).
+/// - In monocular camera perception, a distant sign's 2D bounding-box height changes very slowly over
+///   several metres of driving; if the tracker blended new `posENU` measurements (`egoENU + fwd * distSize`)
+///   on every frame, the sign would be dragged forward along with the car!
+/// - Therefore, once a roadside sign or traffic light is anchored in world ENU coordinates (after its
+///   initial 2 frames), its `positionENU` is 100% LOCKED in world space: re-detections keep it alive
+///   and update its state (e.g. traffic light colour) without ever dragging its position with the car.
 final class ActorTracker {
     private var nextID: Int = 1
     private(set) var tracks: [TrackedActor] = []
 
     private let maxUnseenRoadActor: Double = 1.25
-    private let maxUnseenSign: Double = 4.5
+    private let maxUnseenSign: Double = 3.5
 
     func reset() {
         tracks.removeAll()
@@ -22,7 +30,6 @@ final class ActorTracker {
         for i in tracks.indices {
             tracks[i].unseenSeconds += dt
             if !tracks[i].kind.isRoadsideSign {
-                // Only coast actors that have confirmed sustained motion (> 1.1 m/s)
                 if simd_length(tracks[i].velocityENU) > 1.1 {
                     tracks[i].positionENU += tracks[i].velocityENU * dt
                 }
@@ -47,7 +54,9 @@ final class ActorTracker {
                 let cand = detections[dIdx]
                 guard Self.isCompatible(track.kind, cand.det.kind) else { continue }
                 let dist = simd_distance(track.positionENU, cand.posENU)
-                let gate: Double = track.kind.isRoadsideSign ? 5.5 : 4.8
+                // Larger association gate for static roadside signs so monocular depth variation
+                // as the car approaches still matches the anchored world sign instead of spawning a new one
+                let gate: Double = track.kind.isRoadsideSign ? 14.0 : 4.8
                 if dist < gate {
                     pairs.append((tIdx, dIdx, dist))
                 }
@@ -66,11 +75,19 @@ final class ActorTracker {
             let prevPos = tracks[pair.trackIdx].positionENU
             let innov = cand.posENU - prevPos
 
-            let alpha = tracks[pair.trackIdx].kind.isRoadsideSign ? 0.30 : 0.38
-            let beta = tracks[pair.trackIdx].kind.isRoadsideSign ? 0.0 : 0.16
-            tracks[pair.trackIdx].positionENU = prevPos + alpha * innov
+            if tracks[pair.trackIdx].kind.isRoadsideSign {
+                // Static world object (traffic light / sign):
+                // Lock its world position completely once anchored (`ageFrames >= 2`),
+                // so it never moves forward with the car!
+                if tracks[pair.trackIdx].ageFrames < 2 && simd_length(innov) < 2.0 {
+                    tracks[pair.trackIdx].positionENU = prevPos + 0.25 * innov
+                }
+                tracks[pair.trackIdx].velocityENU = .zero
+            } else {
+                let alpha = 0.38
+                let beta = 0.16
+                tracks[pair.trackIdx].positionENU = prevPos + alpha * innov
 
-            if !tracks[pair.trackIdx].kind.isRoadsideSign {
                 let instVel = innov / safeDt
                 var newVel = tracks[pair.trackIdx].velocityENU * (1.0 - beta) + instVel * beta
                 let speed = simd_length(newVel)
@@ -81,8 +98,6 @@ final class ActorTracker {
                 }
                 tracks[pair.trackIdx].velocityENU = newVel
 
-                // Only update vehicle/pedestrian orientation when moving steadily (> 2.0 m/s),
-                // preventing parked or slow vehicles from spinning when the ego car turns.
                 let minSpeedForHeading = (tracks[pair.trackIdx].kind == .person) ? 0.9 : 2.2
                 if speed > minSpeedForHeading && tracks[pair.trackIdx].ageFrames >= 3 {
                     let motionHeading = atan2(newVel.x, newVel.y)

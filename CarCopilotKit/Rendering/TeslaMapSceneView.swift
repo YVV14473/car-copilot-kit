@@ -3,17 +3,20 @@ import MapKit
 import SceneKit
 import simd
 
-/// Combines Apple Maps' realistic 3D view (`MKStandardMapConfiguration(elevationStyle: .realistic)`)
-/// with a transparent, frame-synchronized SceneKit 3D layer that renders the user's Peugeot 3008,
-/// the gyroscope-predicted trajectory ribbon, surrounding pedestrians, vehicles, bikes and 3D traffic signs.
+/// Combines Apple Maps' 3D view with a close-up, high-detail Tesla-FSD 3D SceneKit layer
+/// rendering the user's Peugeot 3008, the detailed multi-lane road corridor, the gyroscope-predicted
+/// trajectory ribbon, surrounding pedestrians, vehicles, bikes, traffic lights and 3D traffic signs.
 ///
-/// Car-Centric SceneKit Coordinate Architecture:
-/// - In SceneKit space, the ego Peugeot 3008 (`egoCarNode`) and the predicted path ribbon (`ribbonNode`)
-///   sit at the origin `(0, 0, 0)` facing `-Z` (forward), and `cameraNode` sits directly behind the car at
-///   `(0, heightUp, +horizontalBack)` with `yaw = 0` and `roll = 0` at all times!
-/// - Surrounding actors are placed at their car-relative ground offsets `(rightMeters, 0, -forwardMeters)`.
-/// - Because neither `cameraNode` nor `egoCarNode` rotates in 3D SceneKit space, turning the steering wheel
-///   NEVER causes camera orbit lag, Euler pitch/roll cross-coupling, or rigid-body swinging of other cars/trucks.
+/// Key fixes for scale & visual clarity:
+/// 1. The SceneKit chase camera sits at TRUE Tesla FSD close-up distance (`11.0 m` in "Muy cerca",
+///    `14.0 m` in "Tesla", `20.0 m` in "Amplio") directly behind the Peugeot 3008 (`4.45 × 1.84 m`),
+///    so the car and surrounding vehicles/pedestrians are rendered large and detailed (~115 pt wide)
+///    instead of being shrunk to a tiny speck by MapKit's ~90 m altitude clamp.
+/// 2. `mapView.showsBuildings` is disabled by default (toggleable) so Apple Maps' oversized extruded
+///    grey building blocks never obscure the road or dwarf the Peugeot 3008.
+/// 3. `DetailedRoadNode` renders crisp 3D lane dashes, road edges, curbs and roadside trees at 1:1
+///    ground scale (`distanceTraveledMeters`), so even in cities without Apple's "Detailed City Experience"
+///    the road has full close-up Tesla detail.
 struct TeslaMapSceneView: UIViewRepresentable {
     @ObservedObject var viewModel: CopilotViewModel
 
@@ -39,6 +42,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
         let scene = SCNScene()
 
         private let cameraNode = SCNNode()
+        private let detailedRoadNode = DetailedRoadNode()
         private let egoCarNode = ActorNodeFactory.makePeugeot3008Node()
         private let ribbonNode = SCNNode()
         private var actorNodes: [Int: (node: SCNNode, kind: ActorKind)] = [:]
@@ -61,7 +65,12 @@ struct TeslaMapSceneView: UIViewRepresentable {
             config.pointOfInterestFilter = .excludingAll
             config.showsTraffic = false
             mapView.preferredConfiguration = config
-            mapView.showsBuildings = true
+            // Disable oversized 3D building extrusion blocks so they don't dwarf the close-up car
+            mapView.showsBuildings = false
+            mapView.cameraZoomRange = MKMapView.CameraZoomRange(
+                minCenterCoordinateDistance: 12,
+                maxCenterCoordinateDistance: 250
+            )
             mapView.showsCompass = false
             mapView.showsScale = false
             mapView.isPitchEnabled = true
@@ -97,6 +106,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
             configureLighting()
             configureCamera()
 
+            scene.rootNode.addChildNode(detailedRoadNode)
             scene.rootNode.addChildNode(egoCarNode)
             scene.rootNode.addChildNode(ribbonNode)
 
@@ -109,7 +119,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
         private func configureLighting() {
             let ambient = SCNLight()
             ambient.type = .ambient
-            ambient.intensity = 540
+            ambient.intensity = 580
             ambient.temperature = 6200
             let ambientNode = SCNNode()
             ambientNode.light = ambient
@@ -117,7 +127,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
             let sun = SCNLight()
             sun.type = .directional
-            sun.intensity = 920
+            sun.intensity = 980
             sun.temperature = 5600
             let sunNode = SCNNode()
             sunNode.light = sun
@@ -127,10 +137,10 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
         private func configureCamera() {
             let cam = SCNCamera()
-            cam.fieldOfView = 36
+            cam.fieldOfView = 42
             cam.projectionDirection = .vertical
-            cam.zNear = 0.5
-            cam.zFar = 350
+            cam.zNear = 0.4
+            cam.zFar = 250
             cameraNode.camera = cam
             scene.rootNode.addChildNode(cameraNode)
             scnView.pointOfView = cameraNode
@@ -140,43 +150,11 @@ struct TeslaMapSceneView: UIViewRepresentable {
             let dt = link.targetTimestamp - link.timestamp
             viewModel.tickFrame(dt: dt, timestamp: link.timestamp)
 
-            guard let egoCoord = viewModel.egoCoordinate,
-                  let frame = viewModel.localFrame else { return }
+            // Update close-up SceneKit chase camera according to user's zoom preset (11m / 14m / 20m)
+            updateCloseUpSceneCamera(preset: viewModel.zoomPreset)
 
-            let egoENU = viewModel.egoPositionENU
-            let heading = viewModel.egoHeading
-            let headingDeg = (Angle.deg(heading).truncatingRemainder(dividingBy: 360) + 360)
-                .truncatingRemainder(dividingBy: 360)
-
-            let dist = viewModel.cameraDistanceMeters
-            let pitch = viewModel.cameraPitchDegrees
-            let lookAheadMeters = dist * 0.22
-            let fwd = forwardENU(heading)
-            let right = rightENU(heading)
-            let lookAtENU = egoENU + fwd * lookAheadMeters
-
-            let posDelta = simd_distance(lookAtENU, lastMapLookAtENU)
-            var headDelta = abs(headingDeg - lastMapHeadingDeg)
-            if headDelta > 180 { headDelta = 360 - headDelta }
-
-            if posDelta > 0.10 || headDelta > 0.15 || dist != lastMapDistance || pitch != lastMapPitch {
-                lastMapLookAtENU = lookAtENU
-                lastMapHeadingDeg = headingDeg
-                lastMapDistance = dist
-                lastMapPitch = pitch
-
-                let lookAtCoord = frame.toGeo(lookAtENU)
-                mapView.camera = MKMapCamera(lookingAtCenter: lookAtCoord,
-                                             fromDistance: dist,
-                                             pitch: pitch,
-                                             heading: headingDeg)
-            }
-
-            syncSceneCameraToMap(egoCoord: egoCoord,
-                                 egoENU: egoENU,
-                                 fwd: fwd,
-                                 right: right,
-                                 frame: frame)
+            // Scroll high-detail 3D road dashes & trees by exact physical distance traveled
+            detailedRoadNode.update(distanceTraveled: viewModel.distanceTraveledMeters)
 
             // Rebuild local trajectory ribbon ONLY when steering curvature or obstacle warning changes
             let path = viewModel.predictedPath
@@ -190,6 +168,37 @@ struct TeslaMapSceneView: UIViewRepresentable {
                 )
             }
 
+            guard let frame = viewModel.localFrame else { return }
+
+            let egoENU = viewModel.egoPositionENU
+            let heading = viewModel.egoHeading
+            let headingDeg = (Angle.deg(heading).truncatingRemainder(dividingBy: 360) + 360)
+                .truncatingRemainder(dividingBy: 360)
+
+            let mapDist = viewModel.cameraDistanceMeters
+            let mapPitch = viewModel.cameraPitchDegrees
+            let lookAheadMeters = mapDist * 0.24
+            let fwd = forwardENU(heading)
+            let right = rightENU(heading)
+            let lookAtENU = egoENU + fwd * lookAheadMeters
+
+            let posDelta = simd_distance(lookAtENU, lastMapLookAtENU)
+            var headDelta = abs(headingDeg - lastMapHeadingDeg)
+            if headDelta > 180 { headDelta = 360 - headDelta }
+
+            if posDelta > 0.10 || headDelta > 0.15 || mapDist != lastMapDistance || mapPitch != lastMapPitch {
+                lastMapLookAtENU = lookAtENU
+                lastMapHeadingDeg = headingDeg
+                lastMapDistance = mapDist
+                lastMapPitch = mapPitch
+
+                let lookAtCoord = frame.toGeo(lookAtENU)
+                mapView.camera = MKMapCamera(lookingAtCenter: lookAtCoord,
+                                             fromDistance: mapDist,
+                                             pitch: mapPitch,
+                                             heading: headingDeg)
+            }
+
             syncActorsCarCentric(egoENU: egoENU,
                                  egoHeading: heading,
                                  fwd: fwd,
@@ -197,47 +206,30 @@ struct TeslaMapSceneView: UIViewRepresentable {
                                  time: link.timestamp)
         }
 
-        private func syncSceneCameraToMap(egoCoord: CLLocationCoordinate2D,
-                                          egoENU: SIMD2<Double>,
-                                          fwd: SIMD2<Double>,
-                                          right: SIMD2<Double>,
-                                          frame: LocalFrame) {
-            let bounds = mapView.bounds
-            guard bounds.width > 10, bounds.height > 10 else { return }
+        /// Positions the SceneKit camera at true Tesla FSD close-up chase distance behind the Peugeot 3008
+        /// so the car (4.45 m × 1.84 m) and surrounding actors are large, crisp and properly proportioned.
+        private func updateCloseUpSceneCamera(preset: CopilotViewModel.CameraZoomPreset) {
+            let chaseBackMeters: Float
+            let chaseHeightMeters: Float
+            let pitchDownDeg: Float
 
-            let probeMeters = 10.0
-            let coordRight = frame.toGeo(egoENU + right * probeMeters)
-            let coordFwd = frame.toGeo(egoENU + fwd * probeMeters)
+            switch preset {
+            case .ultraClose:
+                chaseBackMeters = 8.2
+                chaseHeightMeters = 3.2
+                pitchDownDeg = 16.5
+            case .tesla:
+                chaseBackMeters = 10.6
+                chaseHeightMeters = 4.1
+                pitchDownDeg = 18.0
+            case .overview:
+                chaseBackMeters = 15.5
+                chaseHeightMeters = 5.8
+                pitchDownDeg = 20.5
+            }
 
-            let p0 = mapView.convert(egoCoord, toPointTo: mapView)
-            let pR = mapView.convert(coordRight, toPointTo: mapView)
-            let pF = mapView.convert(coordFwd, toPointTo: mapView)
-
-            let dxR = hypot(pR.x - p0.x, pR.y - p0.y)
-            let dyF = hypot(pF.x - p0.x, pF.y - p0.y)
-            let pxPerMeterX = max(2.5, Double(dxR) / probeMeters)
-            let pxPerMeterY = max(0.6, Double(dyF) / probeMeters)
-
-            let foreshortening = max(0.20, min(0.95, pxPerMeterY / pxPerMeterX))
-            let elevationFromGround = asin(foreshortening)
-
-            let vfovRad = Angle.rad(Double(cameraNode.camera?.fieldOfView ?? 36))
-            let camDist = (Double(bounds.height) * 0.5) / (pxPerMeterX * tan(vfovRad * 0.5))
-
-            let dyScreenPx = Double(p0.y - bounds.midY)
-            let groundForwardOffset = dyScreenPx / max(1.0, pxPerMeterY)
-
-            // In car-centric SceneKit space: ego car is at (0, 0, 0) facing -Z,
-            // and the camera looks at (0, 0, -groundForwardOffset) from straight behind (+Z) with yaw=0, roll=0.
-            let horizontalBack = camDist * cos(elevationFromGround)
-            let heightUp = camDist * sin(elevationFromGround)
-
-            cameraNode.position = SCNVector3(
-                0,
-                Float(heightUp),
-                Float(-groundForwardOffset + horizontalBack)
-            )
-            cameraNode.eulerAngles = SCNVector3(-Float(elevationFromGround), 0, 0)
+            cameraNode.position = SCNVector3(0, chaseHeightMeters, chaseBackMeters)
+            cameraNode.eulerAngles = SCNVector3(-Float(Angle.rad(Double(pitchDownDeg))), 0, 0)
         }
 
         private func syncActorsCarCentric(egoENU: SIMD2<Double>,
@@ -259,7 +251,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
                     actorNodes[actor.id] = entry
                 }
 
-                // Project world ENU offset into car-centric coordinates (rightDist = +X, fwdDist = -Z)
                 let relENU = actor.positionENU - egoENU
                 let rightDist = simd_dot(relENU, right)
                 let fwdDist = simd_dot(relENU, fwd)
@@ -267,7 +258,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
                 entry.node.opacity = CGFloat(actor.opacity)
 
                 if actor.kind.isRoadsideSign {
-                    // Roadside signs face straight toward the driver (+Z in car-centric space)
                     entry.node.eulerAngles = SCNVector3(0, 0, 0)
                 } else {
                     let relHeading = Angle.wrapPi(actor.heading - egoHeading)

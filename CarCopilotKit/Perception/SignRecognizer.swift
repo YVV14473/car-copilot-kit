@@ -13,9 +13,8 @@ final class SignRecognizer {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .fast
         req.usesLanguageCorrection = false
-        req.minimumTextHeight = 0.018
-        // Focus on the road horizon and sides (ignore sky top 12% and hood bottom 22%)
-        req.regionOfInterest = CGRect(x: 0.04, y: 0.22, width: 0.92, height: 0.66)
+        req.minimumTextHeight = 0.022
+        req.regionOfInterest = CGRect(x: 0.04, y: 0.22, width: 0.92, height: 0.62)
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
         try? handler.perform([req])
@@ -24,10 +23,10 @@ final class SignRecognizer {
         let roi = req.regionOfInterest
 
         for obs in (req.results ?? []) {
-            guard let candidate = obs.topCandidates(1).first else { continue }
+            guard let candidate = obs.topCandidates(1).first,
+                  candidate.confidence >= 0.65 else { continue }
             let raw = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
 
-            // Convert ROI-relative Vision box to full-frame Vision box, then top-left
             let b = obs.boundingBox
             let fullVision = CGRect(
                 x: roi.minX + b.minX * roi.width,
@@ -35,7 +34,6 @@ final class SignRecognizer {
                 width: b.width * roi.width,
                 height: b.height * roi.height
             )
-            // Expand text box slightly to approximate the circular sign plate around the digits
             let signBox = ObjectDetector.visionToTopLeft(fullVision).insetBy(
                 dx: -fullVision.width * 0.35,
                 dy: -fullVision.height * 0.45
@@ -48,10 +46,9 @@ final class SignRecognizer {
                     normalizedTopLeftBox: signBox
                 ))
             } else if let value = Int(raw), Self.validSpeedLimits.contains(value) {
-                // Verify aspect ratio & plausible roadside position (avoid reading license plate numbers in centre)
                 let aspect = fullVision.width / max(0.001, fullVision.height)
-                guard aspect > 0.45 && aspect < 2.4 else { continue }
-                let isNearRoadEdge = fullVision.midX < 0.38 || fullVision.midX > 0.62 || fullVision.midY > 0.55
+                guard aspect > 0.45 && aspect < 2.2 else { continue }
+                let isNearRoadEdge = fullVision.midX < 0.36 || fullVision.midX > 0.64
                 guard isNearRoadEdge else { continue }
 
                 detections.append(CameraDetection(

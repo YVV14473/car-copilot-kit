@@ -3,11 +3,6 @@ import CoreLocation
 import simd
 
 /// 5-state Extended Kalman Filter fusing 60-100 Hz IMU with GPS for smooth 60 fps ego pose.
-///
-/// Key stability rule:
-/// - A real car cannot change its road heading when stationary (`speed < 1.2 m/s`).
-/// - Locking `heading` when stationary ensures that turning or tilting the iPhone to test the steering
-///   ribbon never spins the map or the 3D cars/trucks around the ego vehicle.
 final class PoseEKF {
     private(set) var frame: LocalFrame?
     private(set) var east: Double = 0
@@ -18,6 +13,8 @@ final class PoseEKF {
     private(set) var gyroBias: Double = 0
     /// Filtered clockwise yaw rate (rad/s) with bias removed.
     private(set) var yawRate: Double = 0
+    /// Cumulative ground distance traveled in metres (drives 1:1 scrolling of 3D lane dashes & trees).
+    private(set) var distanceTraveled: Double = 0
 
     private var pPos: Double = 25.0
     private var pSpeed: Double = 4.0
@@ -39,6 +36,7 @@ final class PoseEKF {
         north = 0
         speed = 0
         yawRate = 0
+        distanceTraveled = 0
         hasReceivedInitialHeading = false
     }
 
@@ -50,6 +48,7 @@ final class PoseEKF {
         self.heading = Angle.wrapPi(heading)
         self.gyroBias = 0
         self.yawRate = 0
+        self.distanceTraveled = 0
         self.pPos = 9.0
         self.pSpeed = 1.0
         self.pHeading = 0.08
@@ -63,8 +62,6 @@ final class PoseEKF {
         let unbiasedYaw = measuredYawRateCW - gyroBias
         yawRate = yawRate * 0.78 + unbiasedYaw * 0.22
 
-        // When stationary or crawling (< 1.2 m/s), do NOT spin the road heading from gyro movements!
-        // That way, tilting/rotating the phone to steer the blue trajectory ribbon never rotates the 3D world.
         if speed < 1.2 {
             if speed < 0.30 && abs(forwardAccel) < 0.40 {
                 speed = max(0, speed * 0.85)
@@ -73,21 +70,24 @@ final class PoseEKF {
                 }
             } else {
                 speed = max(0, min(65.0, speed + forwardAccel * dt))
-                east += speed * sin(heading) * dt
-                north += speed * cos(heading) * dt
+                let ds = speed * dt
+                east += ds * sin(heading)
+                north += ds * cos(heading)
+                distanceTraveled += ds
             }
             return
         }
 
-        // Physical bicycle-model yaw-rate limit at current speed
         let maxPhysicalYawRate = speed / VehicleSpec.minTurnRadius
         let clampedVehicleYaw = max(-maxPhysicalYawRate, min(maxPhysicalYawRate, unbiasedYaw))
 
         let midHeading = heading + 0.5 * clampedVehicleYaw * dt
         heading = Angle.wrapPi(heading + clampedVehicleYaw * dt)
         speed = max(0, min(65.0, speed + forwardAccel * dt))
-        east += speed * sin(midHeading) * dt
-        north += speed * cos(midHeading) * dt
+        let ds = speed * dt
+        east += ds * sin(midHeading)
+        north += ds * cos(midHeading)
+        distanceTraveled += ds
 
         pPos += (0.8 + 0.15 * speed) * dt
         pSpeed += 0.6 * dt
@@ -95,15 +95,12 @@ final class PoseEKF {
         pBias += 1e-5 * dt
     }
 
-    /// Sets the initial compass heading once when first acquiring orientation in real mode,
-    /// without continuously spinning the world if the user turns the phone in their hand.
     func setInitialCompassHeadingIfNeeded(degrees: Double) {
         guard degrees >= 0, !hasReceivedInitialHeading else { return }
         hasReceivedInitialHeading = true
         heading = Angle.wrapPi(Angle.rad(degrees))
     }
 
-    /// GPS measurement update. Automatically re-anchors the local frame if the GPS fix is far (> 300 m).
     func updateGPS(coordinate: CLLocationCoordinate2D,
                    horizontalAccuracy: Double,
                    speedMPS: Double?,
