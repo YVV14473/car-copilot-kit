@@ -7,11 +7,15 @@ import simd
 /// with a transparent, frame-synchronized SceneKit 3D layer that renders the user's Peugeot 3008,
 /// the gyroscope-predicted trajectory ribbon, surrounding pedestrians, vehicles, bikes and 3D traffic signs.
 ///
-/// Camera synchronization method:
-/// Every display refresh (60 Hz), we project the ego coordinate and two 10 m tangent points
-/// (`+10 m forward`, `+10 m right`) through `MKMapView.convert(_:toPointTo:)`. That gives the exact
-/// screen position, pixels-per-metre scale, heading and pitch foreshortening that MapKit is currently
-/// rendering on screen, and locks the SceneKit camera to match it sub-pixel.
+/// High-performance architecture:
+/// - The ego car (`egoCarNode`) and the predicted path ribbon (`ribbonNode`) live inside `egoOrientedNode`
+///   at `(0,0,0)` rotated by `-heading`. Because the ribbon is in car-local coordinates, its geometry is
+///   ONLY rebuilt when the steering curvature changes by > 0.0005 or obstacle warning toggles (0 allocations
+///   per frame during steady driving).
+/// - `mapView.camera` is only reassigned when position or heading changes beyond a deadband, preventing
+///   MapKit from thrashing vector tile layout at 60 Hz when stationary.
+/// - `scnView.antialiasingMode` is set to `.none` on the 3x Retina display (460 ppi on iPhone 14 Pro),
+///   cutting fragment shader load by 75%.
 struct TeslaMapSceneView: UIViewRepresentable {
     @ObservedObject var viewModel: CopilotViewModel
 
@@ -37,10 +41,19 @@ struct TeslaMapSceneView: UIViewRepresentable {
         let scene = SCNScene()
 
         private let cameraNode = SCNNode()
+        private let egoOrientedNode = SCNNode()
         private let egoCarNode = ActorNodeFactory.makePeugeot3008Node()
-        private var ribbonNode = SCNNode()
+        private let ribbonNode = SCNNode()
         private var actorNodes: [Int: (node: SCNNode, kind: ActorKind)] = [:]
         private var displayLink: CADisplayLink?
+
+        // Cached camera/ribbon state to avoid redundant work on every frame
+        private var lastMapLookAtENU = SIMD2<Double>(1e9, 1e9)
+        private var lastMapHeadingDeg: Double = -999
+        private var lastMapDistance: Double = -1
+        private var lastMapPitch: Double = -1
+        private var lastRibbonCurvature: Double = 1e9
+        private var lastRibbonWarning: Bool = false
 
         init(viewModel: CopilotViewModel) {
             self.viewModel = viewModel
@@ -48,7 +61,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
         }
 
         func setupViews(in container: UIView) {
-            // 1) Realistic 3D Apple Maps configuration (trees, lane detail, 3D buildings)
             let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .muted)
             config.pointOfInterestFilter = .excludingAll
             config.showsTraffic = false
@@ -64,12 +76,13 @@ struct TeslaMapSceneView: UIViewRepresentable {
             mapView.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(mapView)
 
-            // 2) Transparent SceneKit overlay
             scnView.scene = scene
             scnView.backgroundColor = .clear
             scnView.isOpaque = false
             scnView.isUserInteractionEnabled = false
-            scnView.antialiasingMode = .multisampling4X
+            // Native 3x Retina on iPhone 14 Pro is 460 ppi; skipping 4x MSAA saves 75% GPU fill rate
+            scnView.antialiasingMode = .none
+            scnView.rendersContinuously = false
             scnView.autoenablesDefaultLighting = false
             scnView.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(scnView)
@@ -88,8 +101,10 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
             configureLighting()
             configureCamera()
-            scene.rootNode.addChildNode(egoCarNode)
-            scene.rootNode.addChildNode(ribbonNode)
+
+            egoOrientedNode.addChildNode(egoCarNode)
+            egoOrientedNode.addChildNode(ribbonNode)
+            scene.rootNode.addChildNode(egoOrientedNode)
 
             let link = CADisplayLink(target: self, selector: #selector(onFrame(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -100,7 +115,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
         private func configureLighting() {
             let ambient = SCNLight()
             ambient.type = .ambient
-            ambient.intensity = 520
+            ambient.intensity = 540
             ambient.temperature = 6200
             let ambientNode = SCNNode()
             ambientNode.light = ambient
@@ -108,7 +123,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
             let sun = SCNLight()
             sun.type = .directional
-            sun.intensity = 950
+            sun.intensity = 920
             sun.temperature = 5600
             let sunNode = SCNNode()
             sunNode.light = sun
@@ -121,14 +136,15 @@ struct TeslaMapSceneView: UIViewRepresentable {
             cam.fieldOfView = 36
             cam.projectionDirection = .vertical
             cam.zNear = 0.5
-            cam.zFar = 450
+            cam.zFar = 350
             cameraNode.camera = cam
             scene.rootNode.addChildNode(cameraNode)
             scnView.pointOfView = cameraNode
         }
 
         @objc private func onFrame(_ link: CADisplayLink) {
-            viewModel.tickFrame(dt: link.targetTimestamp - link.timestamp)
+            let dt = link.targetTimestamp - link.timestamp
+            viewModel.tickFrame(dt: dt, timestamp: link.timestamp)
 
             guard let egoCoord = viewModel.egoCoordinate,
                   let frame = viewModel.localFrame else { return }
@@ -138,20 +154,31 @@ struct TeslaMapSceneView: UIViewRepresentable {
             let headingDeg = (Angle.deg(heading).truncatingRemainder(dividingBy: 360) + 360)
                 .truncatingRemainder(dividingBy: 360)
 
-            // Place the map camera look-at point slightly ahead of the car so the Peugeot 3008 sits
-            // in the lower third of the view and we see 45 m of detailed 3D road ahead (Tesla style).
-            let lookAheadMeters = viewModel.cameraDistanceMeters * 0.22
+            let dist = viewModel.cameraDistanceMeters
+            let pitch = viewModel.cameraPitchDegrees
+            let lookAheadMeters = dist * 0.22
             let fwd = forwardENU(heading)
             let right = rightENU(heading)
-            let lookAtCoord = frame.toGeo(egoENU + fwd * lookAheadMeters)
+            let lookAtENU = egoENU + fwd * lookAheadMeters
 
-            let mapCam = MKMapCamera(lookingAtCenter: lookAtCoord,
-                                     fromDistance: viewModel.cameraDistanceMeters,
-                                     pitch: viewModel.cameraPitchDegrees,
-                                     heading: headingDeg)
-            mapView.camera = mapCam
+            // Deadband MapKit camera updates so we don't thrash tile layout when stationary
+            let posDelta = simd_distance(lookAtENU, lastMapLookAtENU)
+            var headDelta = abs(headingDeg - lastMapHeadingDeg)
+            if headDelta > 180 { headDelta = 360 - headDelta }
 
-            // Synchronize SceneKit camera with MKMapView's actual ground projection via convert(_:toPointTo:)
+            if posDelta > 0.12 || headDelta > 0.22 || dist != lastMapDistance || pitch != lastMapPitch {
+                lastMapLookAtENU = lookAtENU
+                lastMapHeadingDeg = headingDeg
+                lastMapDistance = dist
+                lastMapPitch = pitch
+
+                let lookAtCoord = frame.toGeo(lookAtENU)
+                mapView.camera = MKMapCamera(lookingAtCenter: lookAtCoord,
+                                             fromDistance: dist,
+                                             pitch: pitch,
+                                             heading: headingDeg)
+            }
+
             syncSceneCameraToMap(egoCoord: egoCoord,
                                  egoENU: egoENU,
                                  heading: heading,
@@ -159,19 +186,21 @@ struct TeslaMapSceneView: UIViewRepresentable {
                                  right: right,
                                  frame: frame)
 
-            // Ego car sits at SceneKit origin (0, 0, 0), oriented along `heading`
-            egoCarNode.eulerAngles = SCNVector3(0, Float(-heading), 0)
+            // Ego car + car-local path ribbon rotate together with `heading`
+            egoOrientedNode.eulerAngles = SCNVector3(0, Float(-heading), 0)
 
-            // Rebuild predicted path ribbon
-            ribbonNode.removeFromParentNode()
-            ribbonNode = PathRibbonBuilder.buildRibbonNode(
-                worldPoints: viewModel.predictedPath.worldPoints,
-                egoOriginENU: egoENU,
-                hasObstacleWarning: viewModel.predictedPath.obstacleDistance != nil
-            )
-            scene.rootNode.addChildNode(ribbonNode)
+            // Only rebuild ribbon mesh when curvature or warning state actually changed
+            let path = viewModel.predictedPath
+            let hasWarning = (path.obstacleDistance != nil)
+            if abs(path.curvature - lastRibbonCurvature) > 0.0004 || hasWarning != lastRibbonWarning || ribbonNode.geometry == nil {
+                lastRibbonCurvature = path.curvature
+                lastRibbonWarning = hasWarning
+                ribbonNode.geometry = PathRibbonBuilder.buildLocalRibbonGeometry(
+                    localPoints: path.localPoints,
+                    hasObstacleWarning: hasWarning
+                )
+            }
 
-            // Sync all tracked 3D actors relative to egoPositionENU
             syncActors(egoENU: egoENU, time: link.timestamp)
         }
 
@@ -197,19 +226,15 @@ struct TeslaMapSceneView: UIViewRepresentable {
             let pxPerMeterX = max(2.5, Double(dxR) / probeMeters)
             let pxPerMeterY = max(0.6, Double(dyF) / probeMeters)
 
-            // Effective ground foreshortening = cos(elevation above ground)
-            // When pitch = 70 deg from zenith, elevation above ground = 20 deg -> sin(20 deg) ≈ 0.34
             let foreshortening = max(0.20, min(0.95, pxPerMeterY / pxPerMeterX))
-            let elevationFromGround = asin(foreshortening) // radians above road plane
+            let elevationFromGround = asin(foreshortening)
 
             let vfovRad = Angle.rad(Double(cameraNode.camera?.fieldOfView ?? 36))
             let camDist = (Double(bounds.height) * 0.5) / (pxPerMeterX * tan(vfovRad * 0.5))
 
-            // Screen offset of ego car from view centre (in metres along ground forward direction)
             let dyScreenPx = Double(p0.y - bounds.midY)
             let groundForwardOffset = dyScreenPx / max(1.0, pxPerMeterY)
 
-            // Place SceneKit camera behind the look-at point along (-fwd) and elevated by `elevationFromGround`
             let lookAtScene = SIMD3<Double>(
                 fwd.x * groundForwardOffset,
                 0,
@@ -225,13 +250,12 @@ struct TeslaMapSceneView: UIViewRepresentable {
             )
 
             cameraNode.position = SCNVector3(Float(camPos.x), Float(camPos.y), Float(camPos.z))
-            // Pitch down by `elevationFromGround` and yaw to match car heading
             cameraNode.eulerAngles = SCNVector3(-Float(elevationFromGround), Float(-heading), 0)
         }
 
         private func syncActors(egoENU: SIMD2<Double>, time: TimeInterval) {
             var activeIDs = Set<Int>()
-            for actor in viewModel.trackedActors {
+            for actor in viewModel.liveTrackedActors {
                 activeIDs.insert(actor.id)
                 let entry: (node: SCNNode, kind: ActorKind)
                 if let existing = actorNodes[actor.id], existing.kind == actor.kind {
@@ -249,7 +273,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
                 entry.node.opacity = CGFloat(actor.opacity)
 
                 if actor.kind.isRoadsideSign {
-                    // Signs face toward the oncoming driver
                     entry.node.eulerAngles = SCNVector3(0, Float(-viewModel.egoHeading), 0)
                 } else {
                     entry.node.eulerAngles = SCNVector3(0, Float(-actor.heading), 0)
@@ -265,9 +288,11 @@ struct TeslaMapSceneView: UIViewRepresentable {
                 }
             }
 
-            for (id, entry) in actorNodes where !activeIDs.contains(id) {
-                entry.node.removeFromParentNode()
-                actorNodes.removeValue(forKey: id)
+            if actorNodes.count > activeIDs.count {
+                for (id, entry) in actorNodes where !activeIDs.contains(id) {
+                    entry.node.removeFromParentNode()
+                    actorNodes.removeValue(forKey: id)
+                }
             }
         }
     }

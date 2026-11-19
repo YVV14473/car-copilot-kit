@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreVideo
+import ImageIO
 import UIKit
 import simd
 
@@ -11,7 +12,8 @@ protocol CameraServiceDelegate: AnyObject {
                        timestamp: TimeInterval)
 }
 
-/// Manages the iPhone 14 Pro rear wide camera at 1080p/30fps with intrinsic matrix delivery enabled.
+/// Manages the iPhone 14 Pro rear wide camera at 720p/30fps with intrinsic matrix delivery enabled.
+/// Using 1280x720 (instead of 1080p) cuts pixel-buffer scaling overhead by 2.25x for the 640x640 YOLO11n Core ML input.
 final class CameraService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     weak var delegate: CameraServiceDelegate?
@@ -51,7 +53,9 @@ final class CameraService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
 
         session.beginConfiguration()
-        session.sessionPreset = .hd1920x1080
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        }
 
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
@@ -61,7 +65,6 @@ final class CameraService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
         session.addInput(input)
 
-        // Lock continuous autofocus for infinity/road and cap frame rate at 30 fps for thermal stability
         if (try? device.lockForConfiguration()) != nil {
             if device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusMode = .continuousAutoFocus
@@ -82,7 +85,6 @@ final class CameraService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
 
         if let conn = output.connection(with: .video) {
-            // Keep optical axis aligned with physical mount (no electronic warping)
             if conn.isVideoStabilizationSupported {
                 conn.preferredVideoStabilizationMode = .off
             }
@@ -93,6 +95,18 @@ final class CameraService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
         session.commitConfiguration()
         isConfigured = true
+    }
+
+    /// Maps the gravity vector in device coordinates to the upright `CGImagePropertyOrientation`
+    /// for a rear-camera pixel buffer (whose native sensor orientation is landscape-left `.up`).
+    static func visionOrientation(forGravity g: SIMD3<Double>) -> CGImagePropertyOrientation {
+        if abs(g.x) > abs(g.y) {
+            // Landscape: g.x < 0 is landscape-left (home indicator at bottom, rear camera upright = .up)
+            return g.x < 0 ? .up : .down
+        } else {
+            // Portrait: g.y < 0 is normal portrait (rear camera sensor rotated 90 deg CW = .right)
+            return g.y <= 0 ? .right : .left
+        }
     }
 
     func captureOutput(_ output: AVCaptureOutput,

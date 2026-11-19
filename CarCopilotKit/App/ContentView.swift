@@ -12,6 +12,9 @@ struct ContentView: View {
             // Top & bottom Tesla-style HUD
             VStack(spacing: 12) {
                 topHUD
+                if vm.mode == .realSensors && !vm.hasRealGPSFix {
+                    gpsWaitingBanner
+                }
                 if let warnDist = vm.obstacleWarningMeters, warnDist < 22 {
                     obstacleBanner(distance: warnDist)
                 }
@@ -30,7 +33,6 @@ struct ContentView: View {
 
     private var topHUD: some View {
         HStack(alignment: .top, spacing: 14) {
-            // Speed & EU speed limit sign
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("\(vm.speedKMH)")
@@ -44,7 +46,6 @@ struct ContentView: View {
 
                 SpeedLimitBadge(limit: vm.activeSpeedLimitKMH)
 
-                // Gyro steering wheel indicator (Peugeot 3008 i-Cockpit)
                 VStack(spacing: 3) {
                     Image(systemName: "steeringwheel")
                         .font(.system(size: 24, weight: .semibold))
@@ -67,20 +68,24 @@ struct ContentView: View {
 
             Spacer()
 
-            // Live Camera PiP + actor counter
+            // Live Camera PiP + GPS/YOLO status pill
             VStack(alignment: .trailing, spacing: 8) {
                 if vm.showCameraPiP {
                     CameraPreviewPiP(session: vm.cameraService.session,
                                      detections: vm.latestCameraDetections)
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Circle()
-                        .fill(vm.usingNeuralEngineYOLO ? Color.green : Color.orange)
+                        .fill(vm.mode == .realSensors
+                              ? (vm.hasRealGPSFix ? Color.green : Color.yellow)
+                              : Color.cyan)
                         .frame(width: 8, height: 8)
-                    Text("\(vm.trackedActors.count) objetos 3D")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.9))
+                    Text(vm.mode == .realSensors
+                         ? (vm.hasRealGPSFix ? "GPS ±\(vm.gpsAccuracyMeters)m · \(vm.hudObjectCount) obj" : "GPS...")
+                         : "Demo · \(vm.hudObjectCount) obj")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.92))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -88,6 +93,20 @@ struct ContentView: View {
                 .clipShape(Capsule())
             }
         }
+    }
+
+    private var gpsWaitingBanner: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .tint(.white)
+            Text("Obteniendo ubicación GPS real del iPhone…")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
     }
 
     private func obstacleBanner(distance: Double) -> some View {
@@ -126,7 +145,6 @@ struct ContentView: View {
             }
 
             HStack(spacing: 10) {
-                // Real Car vs Demo 3D picker
                 Picker("Modo", selection: $vm.mode) {
                     ForEach(CopilotViewModel.DriveMode.allCases, id: \.self) { m in
                         Text(m.rawValue).tag(m)
@@ -135,7 +153,6 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 210)
 
-                // Camera zoom preset (52 m / 68 m / 96 m)
                 Menu {
                     ForEach(CopilotViewModel.CameraZoomPreset.allCases, id: \.self) { preset in
                         Button {
@@ -158,7 +175,6 @@ struct ContentView: View {
                         .clipShape(Capsule())
                 }
 
-                // Calibrate mount gyro
                 Button {
                     vm.calibrateMount()
                 } label: {
@@ -170,7 +186,6 @@ struct ContentView: View {
                         .clipShape(Capsule())
                 }
 
-                // Toggle camera PiP
                 Button {
                     vm.showCameraPiP.toggle()
                 } label: {
