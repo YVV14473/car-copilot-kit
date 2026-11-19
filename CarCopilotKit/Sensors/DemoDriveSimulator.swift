@@ -3,11 +3,14 @@ import CoreLocation
 import CoreGraphics
 import simd
 
-/// Built-in realistic urban driving simulator so the user can test the 3D Apple Maps view,
-/// the Peugeot 3008 model, the gyroscope trajectory ribbon, pedestrians, cars, bikes and signs
-/// right away (at home or in the Xcode Simulator) before mounting the phone in the car.
+/// Built-in urban driving simulator for testing at home.
+///
+/// Key guarantee:
+/// - The ego car drives smoothly along the 3D avenue (`roadHeading = city.initialHeadingRad`),
+///   and all surrounding vehicles, trucks, bikes, pedestrians and signs stay in their world-space lanes.
+/// - Turning or tilting the iPhone ("girar el volante") steers ONLY the blue Tesla trajectory ribbon
+///   and the HUD steering wheel indicator, NEVER spinning the map or the other vehicles!
 final class DemoDriveSimulator {
-    /// Preset cities with Apple Maps Detailed City Experience (3D trees, road markings, landmarks).
     enum PresetCity: String, CaseIterable, Identifiable {
         case madrid = "Madrid (Castellana)"
         case paris = "París (Champs-Élysées)"
@@ -28,109 +31,94 @@ final class DemoDriveSimulator {
 
         var initialHeadingRad: Double {
             switch self {
-            case .madrid: return Angle.rad(5)          // North along Paseo de la Castellana
-            case .paris: return Angle.rad(296)         // NW toward Arc de Triomphe
-            case .sanFrancisco: return Angle.rad(230)  // SW along Market St
+            case .madrid: return Angle.rad(5)
+            case .paris: return Angle.rad(296)
+            case .sanFrancisco: return Angle.rad(230)
             }
         }
     }
 
     private(set) var elapsed: Double = 0
-    var city: PresetCity = .madrid
-    /// If true, uses the real iPhone gyroscope to steer the demo car when the user tilts/rotates the phone!
-    var useLiveGyroForSteering: Bool = true
+    var city: PresetCity = .madrid {
+        didSet { elapsed = 0 }
+    }
 
     func step(dt: Double,
-              liveGyroYawRate: Double,
               ekf: PoseEKF) -> (detections: [(det: CameraDetection, posENU: SIMD2<Double>)],
                                 speedLimit: Int) {
+        let roadHeading = city.initialHeadingRad
         if !ekf.isInitialized {
-            ekf.reset(origin: city.origin, heading: city.initialHeadingRad, speed: 11.5)
+            ekf.reset(origin: city.origin, heading: roadHeading, speed: 11.0)
         }
         elapsed += dt
 
-        // Smooth urban speed profile (32 - 48 km/h) with gentle lane bends or live gyro steering
-        let targetSpeed = 11.2 + 2.2 * sin(elapsed * 0.28)
-        let accel = (targetSpeed - ekf.speed) * 1.4
-        let syntheticYaw = 0.095 * sin(elapsed * 0.42) + 0.05 * cos(elapsed * 0.95)
-        let yawRate = (useLiveGyroForSteering && abs(liveGyroYawRate) > 0.03)
-            ? liveGyroYawRate
-            : syntheticYaw
+        // Advance smoothly along the avenue without rotating `ekf.heading` when the user tilts the phone
+        let targetSpeed = 11.0
+        let accel = (targetSpeed - ekf.speed) * 1.5
+        ekf.predict(dt: dt, measuredYawRateCW: 0, forwardAccel: accel)
 
-        ekf.predict(dt: dt, measuredYawRateCW: yawRate, forwardAccel: accel)
+        let roadFwd = forwardENU(roadHeading)
+        let roadRight = rightENU(roadHeading)
+        let egoAlongRoad = simd_dot(ekf.positionENU, roadFwd)
+        let roadAnchor = roadFwd * egoAlongRoad
 
-        let egoPos = ekf.positionENU
-        let h = ekf.heading
-        let fwd = forwardENU(h)
-        let right = rightENU(h)
-
-        // Generate surrounding traffic & pedestrians relative to the moving corridor
         var out: [(det: CameraDetection, posENU: SIMD2<Double>)] = []
 
-        // 1) Lead car in same lane (18–26 m ahead)
-        let leadFwd = 21.0 + 4.0 * sin(elapsed * 0.5)
+        // 1) Lead car in centre lane
+        let leadFwd = 21.0 + 3.5 * sin(elapsed * 0.45)
         out.append((
             CameraDetection(kind: .car, confidence: 0.95,
                             normalizedTopLeftBox: CGRect(x: 0.44, y: 0.48, width: 0.12, height: 0.14)),
-            egoPos + fwd * leadFwd
+            roadAnchor + roadFwd * leadFwd
         ))
 
-        // 2) Passing car in adjacent left lane
-        let leftCarFwd = 10.0 + fmod(elapsed * 3.8, 34.0)
+        // 2) Passing car in left lane (-3.5 m)
+        let leftCarFwd = 10.0 + fmod(elapsed * 3.5, 34.0)
         out.append((
             CameraDetection(kind: .car, confidence: 0.92,
                             normalizedTopLeftBox: CGRect(x: 0.25, y: 0.50, width: 0.13, height: 0.14)),
-            egoPos + fwd * leftCarFwd - right * 3.5
+            roadAnchor + roadFwd * leftCarFwd - roadRight * 3.5
         ))
 
-        // 3) Cyclist in right bike lane
-        let bikeFwd = 13.0 + 3.5 * cos(elapsed * 0.45)
+        // 3) Cyclist in right bike lane (+3.3 m)
+        let bikeFwd = 14.0 + 3.0 * cos(elapsed * 0.4)
         out.append((
             CameraDetection(kind: .bicycle, confidence: 0.89,
                             normalizedTopLeftBox: CGRect(x: 0.68, y: 0.53, width: 0.06, height: 0.13)),
-            egoPos + fwd * bikeFwd + right * 3.3
+            roadAnchor + roadFwd * bikeFwd + roadRight * 3.3
         ))
 
-        // 4) Two pedestrians walking along the right pavement & one near crosswalk
-        let ped1Fwd = 9.0 + fmod(elapsed * 2.1, 22.0)
+        // 4) Two pedestrians on sidewalks (+5.2 m and -5.6 m)
+        let ped1Fwd = 9.0 + fmod(elapsed * 1.4, 22.0)
         out.append((
             CameraDetection(kind: .person, confidence: 0.93,
                             normalizedTopLeftBox: CGRect(x: 0.78, y: 0.52, width: 0.05, height: 0.16)),
-            egoPos + fwd * ped1Fwd + right * 5.2
+            roadAnchor + roadFwd * ped1Fwd + roadRight * 5.2
         ))
-        let ped2Fwd = 16.0 + fmod(elapsed * 1.7 + 9.0, 24.0)
+        let ped2Fwd = 16.0 + fmod(elapsed * 1.3 + 9.0, 24.0)
         out.append((
             CameraDetection(kind: .person, confidence: 0.90,
                             normalizedTopLeftBox: CGRect(x: 0.16, y: 0.52, width: 0.05, height: 0.15)),
-            egoPos + fwd * ped2Fwd - right * 5.6
+            roadAnchor + roadFwd * ped2Fwd - roadRight * 5.6
         ))
 
-        // 5) Delivery van / truck further ahead in right lane
-        let truckFwd = 34.0 + 3.0 * sin(elapsed * 0.31)
+        // 5) Truck in right lane (+3.6 m)
+        let truckFwd = 33.0 + 2.5 * sin(elapsed * 0.3)
         out.append((
             CameraDetection(kind: .truck, confidence: 0.88,
                             normalizedTopLeftBox: CGRect(x: 0.58, y: 0.42, width: 0.12, height: 0.17)),
-            egoPos + fwd * truckFwd + right * 3.6
+            roadAnchor + roadFwd * truckFwd + roadRight * 3.6
         ))
 
-        // 6) Roadside speed limit sign (50 km/h or 30 km/h alternating every 25 s)
-        let activeLimit = (Int(elapsed / 25.0) % 2 == 0) ? 50 : 30
-        let signFwd = 26.0 - fmod(elapsed * ekf.speed, 24.0)
-        if signFwd > 3.5 {
+        // 6) Fixed-position roadside speed limit signs every 60 m
+        let activeLimit = 50
+        let nextSignIndex = ceil((egoAlongRoad + 4.0) / 60.0)
+        let signAlongRoad = nextSignIndex * 60.0
+        if signAlongRoad - egoAlongRoad < 42.0 {
             out.append((
                 CameraDetection(kind: .speedLimit(activeLimit), confidence: 0.96,
                                 normalizedTopLeftBox: CGRect(x: 0.82, y: 0.36, width: 0.06, height: 0.09)),
-                egoPos + fwd * signFwd + right * 4.4
-            ))
-        }
-
-        // 7) Traffic light at intersection ahead
-        let tlFwd = 30.0 - fmod(elapsed * ekf.speed * 0.5, 27.0)
-        if tlFwd > 5.0 {
-            out.append((
-                CameraDetection(kind: .trafficLight(.green), confidence: 0.91,
-                                normalizedTopLeftBox: CGRect(x: 0.75, y: 0.28, width: 0.04, height: 0.09)),
-                egoPos + fwd * tlFwd + right * 4.7
+                roadFwd * signAlongRoad + roadRight * 4.5
             ))
         }
 

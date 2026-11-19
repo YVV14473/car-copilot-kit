@@ -2,24 +2,28 @@ import Foundation
 import CoreLocation
 import simd
 
-/// 5-state Extended Kalman Filter fusing 60-100 Hz IMU with GPS and compass for smooth 60 fps ego pose.
+/// 5-state Extended Kalman Filter fusing 60-100 Hz IMU with GPS for smooth 60 fps ego pose.
 ///
-/// State vector: `[east (m), north (m), speed (m/s), heading (rad CW from North), gyroBias (rad/s)]`.
+/// Key stability rule:
+/// - A real car cannot change its road heading when stationary (`speed < 1.2 m/s`).
+/// - Locking `heading` when stationary ensures that turning or tilting the iPhone to test the steering
+///   ribbon never spins the map or the 3D cars/trucks around the ego vehicle.
 final class PoseEKF {
     private(set) var frame: LocalFrame?
     private(set) var east: Double = 0
     private(set) var north: Double = 0
     private(set) var speed: Double = 0
-    /// Heading in radians clockwise from true north (`0` = N, `pi/2` = E).
+    /// Road heading in radians clockwise from true north (`0` = N, `pi/2` = E).
     private(set) var heading: Double = 0
     private(set) var gyroBias: Double = 0
     /// Filtered clockwise yaw rate (rad/s) with bias removed.
     private(set) var yawRate: Double = 0
 
-    private var pPos: Double = 25.0       // m^2
-    private var pSpeed: Double = 4.0      // (m/s)^2
-    private var pHeading: Double = 0.25   // rad^2
-    private var pBias: Double = 0.005     // (rad/s)^2
+    private var pPos: Double = 25.0
+    private var pSpeed: Double = 4.0
+    private var pHeading: Double = 0.25
+    private var pBias: Double = 0.005
+    private var hasReceivedInitialHeading = false
 
     var isInitialized: Bool { frame != nil }
 
@@ -35,6 +39,7 @@ final class PoseEKF {
         north = 0
         speed = 0
         yawRate = 0
+        hasReceivedInitialHeading = false
     }
 
     func reset(origin: CLLocationCoordinate2D, heading: Double = 0, speed: Double = 0) {
@@ -58,37 +63,44 @@ final class PoseEKF {
         let unbiasedYaw = measuredYawRateCW - gyroBias
         yawRate = yawRate * 0.78 + unbiasedYaw * 0.22
 
-        // Integrate gyro heading even at low speed so turning the car/phone responds immediately
-        let midHeading = heading + 0.5 * unbiasedYaw * dt
-        heading = Angle.wrapPi(heading + unbiasedYaw * dt)
-        pHeading += 0.015 * dt
-
-        // Dead-reckoning guard for linear speed when stationary
-        if speed < 0.30 && abs(forwardAccel) < 0.40 {
-            speed = max(0, speed * 0.85)
-            if abs(measuredYawRateCW) < 0.03 {
-                gyroBias += 0.015 * (measuredYawRateCW - gyroBias)
+        // When stationary or crawling (< 1.2 m/s), do NOT spin the road heading from gyro movements!
+        // That way, tilting/rotating the phone to steer the blue trajectory ribbon never rotates the 3D world.
+        if speed < 1.2 {
+            if speed < 0.30 && abs(forwardAccel) < 0.40 {
+                speed = max(0, speed * 0.85)
+                if abs(measuredYawRateCW) < 0.03 {
+                    gyroBias += 0.015 * (measuredYawRateCW - gyroBias)
+                }
+            } else {
+                speed = max(0, min(65.0, speed + forwardAccel * dt))
+                east += speed * sin(heading) * dt
+                north += speed * cos(heading) * dt
             }
             return
         }
 
+        // Physical bicycle-model yaw-rate limit at current speed
+        let maxPhysicalYawRate = speed / VehicleSpec.minTurnRadius
+        let clampedVehicleYaw = max(-maxPhysicalYawRate, min(maxPhysicalYawRate, unbiasedYaw))
+
+        let midHeading = heading + 0.5 * clampedVehicleYaw * dt
+        heading = Angle.wrapPi(heading + clampedVehicleYaw * dt)
         speed = max(0, min(65.0, speed + forwardAccel * dt))
         east += speed * sin(midHeading) * dt
         north += speed * cos(midHeading) * dt
 
         pPos += (0.8 + 0.15 * speed) * dt
         pSpeed += 0.6 * dt
+        pHeading += 0.015 * dt
         pBias += 1e-5 * dt
     }
 
-    /// Compass heading update (used when stationary or moving below 2.5 m/s where GPS course is unavailable).
-    func updateCompassHeading(degrees: Double) {
-        guard degrees >= 0 else { return }
-        let measHeading = Angle.wrapPi(Angle.rad(degrees))
-        let innov = Angle.wrapPi(measHeading - heading)
-        // Stronger gain when stationary, gentle correction when moving
-        let gain = speed < 2.2 ? 0.18 : 0.03
-        heading = Angle.wrapPi(heading + gain * innov)
+    /// Sets the initial compass heading once when first acquiring orientation in real mode,
+    /// without continuously spinning the world if the user turns the phone in their hand.
+    func setInitialCompassHeadingIfNeeded(degrees: Double) {
+        guard degrees >= 0, !hasReceivedInitialHeading else { return }
+        hasReceivedInitialHeading = true
+        heading = Angle.wrapPi(Angle.rad(degrees))
     }
 
     /// GPS measurement update. Automatically re-anchors the local frame if the GPS fix is far (> 300 m).
@@ -100,6 +112,7 @@ final class PoseEKF {
         let initialSpeed = max(0, speedMPS ?? 0)
         guard let frame = frame else {
             reset(origin: coordinate, heading: initialHeading, speed: initialSpeed)
+            if (courseDeg ?? -1) >= 0 { hasReceivedInitialHeading = true }
             return
         }
 
@@ -107,8 +120,6 @@ final class PoseEKF {
         let dE = meas.x - east
         let dN = meas.y - north
 
-        // If the GPS fix is more than 300 m away (e.g. first real GPS fix after switching modes),
-        // snap directly to the real coordinate instead of slowly drifting across countries.
         if hypot(dE, dN) > 300.0 {
             reset(origin: coordinate, heading: initialHeading, speed: initialSpeed)
             return
@@ -121,7 +132,6 @@ final class PoseEKF {
         pPos *= (1 - kPos)
 
         if let s = speedMPS, s >= 0 {
-            // When GPS reports 0 m/s, damp EKF speed quickly so the car stops cleanly
             let rSpeed = s < 0.3 ? 0.08 : 0.35
             let kSpeed = pSpeed / (pSpeed + rSpeed)
             speed = max(0, speed + kSpeed * (s - speed))
@@ -132,6 +142,7 @@ final class PoseEKF {
         }
 
         if let cDeg = courseDeg, cDeg >= 0, speed > 2.0 {
+            hasReceivedInitialHeading = true
             let measHeading = Angle.wrapPi(Angle.rad(cDeg))
             let innov = Angle.wrapPi(measHeading - heading)
             let rHead = 0.04 / max(1.0, speed / 5.0)

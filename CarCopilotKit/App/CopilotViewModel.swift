@@ -50,7 +50,7 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         }
     }
 
-    // MARK: - Throttled @Published HUD properties (updated at 8 Hz max to avoid SwiftUI 60 Hz re-renders)
+    // MARK: - Throttled @Published HUD properties (updated at 8 Hz max)
 
     @Published var mode: DriveMode = .realSensors {
         didSet { onModeChanged() }
@@ -59,7 +59,7 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         didSet {
             demoSimulator.city = demoCity
             if mode == .demo3D {
-                ekf.reset(origin: demoCity.origin, heading: demoCity.initialHeadingRad, speed: 11.5)
+                ekf.reset(origin: demoCity.origin, heading: demoCity.initialHeadingRad, speed: 11.0)
                 tracker.reset()
             }
         }
@@ -120,7 +120,6 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
     private var lastHUDPublishTime: TimeInterval = 0
     private var lastRealLocation: CLLocation?
     private var lastRealCompassHeading: Double?
-    private let latestGyroYawRate = LockedBox<Double>(0)
     private let pending3DDetections = LockedBox<[(det: CameraDetection, posENU: SIMD2<Double>)]?>(nil)
     private let pending2DDetections = LockedBox<[CameraDetection]?>(nil)
     private let pendingSpeedLimit = LockedBox<Int?>(nil)
@@ -136,7 +135,6 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         UIApplication.shared.isIdleTimerDisabled = true
         usingNeuralEngineYOLO = detector.isUsingNeuralEngineYOLO
         cameraService.delegate = self
-        // Start clean in real sensor mode (waiting for real GPS fix)
         ekf.clear()
         bindSensors()
     }
@@ -149,6 +147,12 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
 
     func calibrateMount() {
         calibrator.calibrateNow()
+        if let deg = lastRealCompassHeading, mode == .realSensors {
+            ekf.clear()
+            if let loc = lastRealLocation {
+                ekf.reset(origin: loc.coordinate, heading: Angle.rad(deg), speed: max(0, loc.speed))
+            }
+        }
         isMountCalibrated = true
     }
 
@@ -160,7 +164,7 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         pending2DDetections.value = nil
 
         if mode == .demo3D {
-            ekf.reset(origin: demoCity.origin, heading: demoCity.initialHeadingRad, speed: 11.5)
+            ekf.reset(origin: demoCity.origin, heading: demoCity.initialHeadingRad, speed: 11.0)
         } else {
             ekf.clear()
             if let loc = lastRealLocation {
@@ -184,7 +188,6 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
                 rotationRate: rotationRate,
                 userAcceleration: userAccel
             )
-            self.latestGyroYawRate.value = yawRateCW
             let visionOrient = CameraService.visionOrientation(forGravity: gravity)
 
             let dt = self.lastMotionTimestamp.map { timestamp - $0 } ?? (1.0 / 60.0)
@@ -232,23 +235,18 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
             DispatchQueue.main.async {
                 self.lastRealCompassHeading = deg
                 if self.mode == .realSensors {
-                    self.ekf.updateCompassHeading(degrees: deg)
+                    self.ekf.setInitialCompassHeadingIfNeeded(degrees: deg)
                 }
             }
         }
     }
 
     /// Called at 60 Hz by `CADisplayLink` in `TeslaMapSceneView`.
-    /// Does NOT mutate `@Published` properties every frame; publishes HUD values at 8 Hz max.
     func tickFrame(dt: TimeInterval, timestamp: TimeInterval) {
         let clampedDt = max(1.0 / 120.0, min(0.1, dt))
 
         if mode == .demo3D {
-            let (demoDets, limit) = demoSimulator.step(
-                dt: clampedDt,
-                liveGyroYawRate: latestGyroYawRate.value,
-                ekf: ekf
-            )
+            let (demoDets, limit) = demoSimulator.step(dt: clampedDt, ekf: ekf)
             tracker.coast(dt: clampedDt)
             tracker.update(detections: demoDets, egoHeading: ekf.heading, dt: clampedDt)
             pendingSpeedLimit.value = limit
@@ -262,15 +260,16 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         }
 
         liveTrackedActors = tracker.tracks
+        // Use `calibrator.steeringYawRate` for the predicted path ribbon so turning/tilting the phone
+        // curves the blue Tesla trajectory ribbon and HUD steering wheel without spinning the 3D world!
         predictedPath = pathPredictor.predict(
             egoPosENU: ekf.positionENU,
             egoHeading: ekf.heading,
-            speedMPS: ekf.speed,
-            yawRateCW: ekf.yawRate,
+            speedMPS: max(ekf.speed, 6.0),
+            yawRateCW: calibrator.steeringYawRate,
             actors: liveTrackedActors
         )
 
-        // Throttle SwiftUI HUD updates to 8 Hz so SwiftUI never stalls SceneKit/MapKit
         if timestamp - lastHUDPublishTime >= 0.125 {
             lastHUDPublishTime = timestamp
 
@@ -310,7 +309,6 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
                        timestamp: TimeInterval) {
         guard mode == .realSensors, !isDetecting.value else { return }
 
-        // Thermal-aware perception rate (15 fps nominal -> 8 fps serious)
         let minInterval: TimeInterval
         switch ProcessInfo.processInfo.thermalState {
         case .nominal, .fair: minInterval = 1.0 / 15.0
@@ -333,7 +331,6 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         let snap = perceptionSnapshot.value
         let proj = projector
         frameCounter += 1
-        // Run OCR sign recognition every ~0.8 s (every 12th detection frame) to save CPU/ANE
         let runSignOCRThisFrame = (frameCounter % 12 == 0)
 
         perceptionQueue.async { [weak self] in

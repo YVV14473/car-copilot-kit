@@ -7,15 +7,13 @@ import simd
 /// with a transparent, frame-synchronized SceneKit 3D layer that renders the user's Peugeot 3008,
 /// the gyroscope-predicted trajectory ribbon, surrounding pedestrians, vehicles, bikes and 3D traffic signs.
 ///
-/// High-performance architecture:
-/// - The ego car (`egoCarNode`) and the predicted path ribbon (`ribbonNode`) live inside `egoOrientedNode`
-///   at `(0,0,0)` rotated by `-heading`. Because the ribbon is in car-local coordinates, its geometry is
-///   ONLY rebuilt when the steering curvature changes by > 0.0005 or obstacle warning toggles (0 allocations
-///   per frame during steady driving).
-/// - `mapView.camera` is only reassigned when position or heading changes beyond a deadband, preventing
-///   MapKit from thrashing vector tile layout at 60 Hz when stationary.
-/// - `scnView.antialiasingMode` is set to `.none` on the 3x Retina display (460 ppi on iPhone 14 Pro),
-///   cutting fragment shader load by 75%.
+/// Car-Centric SceneKit Coordinate Architecture:
+/// - In SceneKit space, the ego Peugeot 3008 (`egoCarNode`) and the predicted path ribbon (`ribbonNode`)
+///   sit at the origin `(0, 0, 0)` facing `-Z` (forward), and `cameraNode` sits directly behind the car at
+///   `(0, heightUp, +horizontalBack)` with `yaw = 0` and `roll = 0` at all times!
+/// - Surrounding actors are placed at their car-relative ground offsets `(rightMeters, 0, -forwardMeters)`.
+/// - Because neither `cameraNode` nor `egoCarNode` rotates in 3D SceneKit space, turning the steering wheel
+///   NEVER causes camera orbit lag, Euler pitch/roll cross-coupling, or rigid-body swinging of other cars/trucks.
 struct TeslaMapSceneView: UIViewRepresentable {
     @ObservedObject var viewModel: CopilotViewModel
 
@@ -41,13 +39,11 @@ struct TeslaMapSceneView: UIViewRepresentable {
         let scene = SCNScene()
 
         private let cameraNode = SCNNode()
-        private let egoOrientedNode = SCNNode()
         private let egoCarNode = ActorNodeFactory.makePeugeot3008Node()
         private let ribbonNode = SCNNode()
         private var actorNodes: [Int: (node: SCNNode, kind: ActorKind)] = [:]
         private var displayLink: CADisplayLink?
 
-        // Cached camera/ribbon state to avoid redundant work on every frame
         private var lastMapLookAtENU = SIMD2<Double>(1e9, 1e9)
         private var lastMapHeadingDeg: Double = -999
         private var lastMapDistance: Double = -1
@@ -80,7 +76,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
             scnView.backgroundColor = .clear
             scnView.isOpaque = false
             scnView.isUserInteractionEnabled = false
-            // Native 3x Retina on iPhone 14 Pro is 460 ppi; skipping 4x MSAA saves 75% GPU fill rate
             scnView.antialiasingMode = .none
             scnView.rendersContinuously = false
             scnView.autoenablesDefaultLighting = false
@@ -102,9 +97,8 @@ struct TeslaMapSceneView: UIViewRepresentable {
             configureLighting()
             configureCamera()
 
-            egoOrientedNode.addChildNode(egoCarNode)
-            egoOrientedNode.addChildNode(ribbonNode)
-            scene.rootNode.addChildNode(egoOrientedNode)
+            scene.rootNode.addChildNode(egoCarNode)
+            scene.rootNode.addChildNode(ribbonNode)
 
             let link = CADisplayLink(target: self, selector: #selector(onFrame(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -127,7 +121,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
             sun.temperature = 5600
             let sunNode = SCNNode()
             sunNode.light = sun
-            sunNode.eulerAngles = SCNVector3(-Float.pi / 3, Float.pi / 5, 0)
+            sunNode.eulerAngles = SCNVector3(-Float.pi / 3, Float.pi / 6, 0)
             scene.rootNode.addChildNode(sunNode)
         }
 
@@ -161,12 +155,11 @@ struct TeslaMapSceneView: UIViewRepresentable {
             let right = rightENU(heading)
             let lookAtENU = egoENU + fwd * lookAheadMeters
 
-            // Deadband MapKit camera updates so we don't thrash tile layout when stationary
             let posDelta = simd_distance(lookAtENU, lastMapLookAtENU)
             var headDelta = abs(headingDeg - lastMapHeadingDeg)
             if headDelta > 180 { headDelta = 360 - headDelta }
 
-            if posDelta > 0.12 || headDelta > 0.22 || dist != lastMapDistance || pitch != lastMapPitch {
+            if posDelta > 0.10 || headDelta > 0.15 || dist != lastMapDistance || pitch != lastMapPitch {
                 lastMapLookAtENU = lookAtENU
                 lastMapHeadingDeg = headingDeg
                 lastMapDistance = dist
@@ -181,15 +174,11 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
             syncSceneCameraToMap(egoCoord: egoCoord,
                                  egoENU: egoENU,
-                                 heading: heading,
                                  fwd: fwd,
                                  right: right,
                                  frame: frame)
 
-            // Ego car + car-local path ribbon rotate together with `heading`
-            egoOrientedNode.eulerAngles = SCNVector3(0, Float(-heading), 0)
-
-            // Only rebuild ribbon mesh when curvature or warning state actually changed
+            // Rebuild local trajectory ribbon ONLY when steering curvature or obstacle warning changes
             let path = viewModel.predictedPath
             let hasWarning = (path.obstacleDistance != nil)
             if abs(path.curvature - lastRibbonCurvature) > 0.0004 || hasWarning != lastRibbonWarning || ribbonNode.geometry == nil {
@@ -201,12 +190,15 @@ struct TeslaMapSceneView: UIViewRepresentable {
                 )
             }
 
-            syncActors(egoENU: egoENU, time: link.timestamp)
+            syncActorsCarCentric(egoENU: egoENU,
+                                 egoHeading: heading,
+                                 fwd: fwd,
+                                 right: right,
+                                 time: link.timestamp)
         }
 
         private func syncSceneCameraToMap(egoCoord: CLLocationCoordinate2D,
                                           egoENU: SIMD2<Double>,
-                                          heading: Double,
                                           fwd: SIMD2<Double>,
                                           right: SIMD2<Double>,
                                           frame: LocalFrame) {
@@ -235,25 +227,24 @@ struct TeslaMapSceneView: UIViewRepresentable {
             let dyScreenPx = Double(p0.y - bounds.midY)
             let groundForwardOffset = dyScreenPx / max(1.0, pxPerMeterY)
 
-            let lookAtScene = SIMD3<Double>(
-                fwd.x * groundForwardOffset,
-                0,
-                -fwd.y * groundForwardOffset
-            )
+            // In car-centric SceneKit space: ego car is at (0, 0, 0) facing -Z,
+            // and the camera looks at (0, 0, -groundForwardOffset) from straight behind (+Z) with yaw=0, roll=0.
             let horizontalBack = camDist * cos(elevationFromGround)
             let heightUp = camDist * sin(elevationFromGround)
 
-            let camPos = SIMD3<Double>(
-                lookAtScene.x - fwd.x * horizontalBack,
-                heightUp,
-                lookAtScene.z - (-fwd.y) * horizontalBack
+            cameraNode.position = SCNVector3(
+                0,
+                Float(heightUp),
+                Float(-groundForwardOffset + horizontalBack)
             )
-
-            cameraNode.position = SCNVector3(Float(camPos.x), Float(camPos.y), Float(camPos.z))
-            cameraNode.eulerAngles = SCNVector3(-Float(elevationFromGround), Float(-heading), 0)
+            cameraNode.eulerAngles = SCNVector3(-Float(elevationFromGround), 0, 0)
         }
 
-        private func syncActors(egoENU: SIMD2<Double>, time: TimeInterval) {
+        private func syncActorsCarCentric(egoENU: SIMD2<Double>,
+                                          egoHeading: Double,
+                                          fwd: SIMD2<Double>,
+                                          right: SIMD2<Double>,
+                                          time: TimeInterval) {
             var activeIDs = Set<Int>()
             for actor in viewModel.liveTrackedActors {
                 activeIDs.insert(actor.id)
@@ -268,14 +259,19 @@ struct TeslaMapSceneView: UIViewRepresentable {
                     actorNodes[actor.id] = entry
                 }
 
+                // Project world ENU offset into car-centric coordinates (rightDist = +X, fwdDist = -Z)
                 let relENU = actor.positionENU - egoENU
-                entry.node.position = SCNVector3(Float(relENU.x), 0, Float(-relENU.y))
+                let rightDist = simd_dot(relENU, right)
+                let fwdDist = simd_dot(relENU, fwd)
+                entry.node.position = SCNVector3(Float(rightDist), 0, Float(-fwdDist))
                 entry.node.opacity = CGFloat(actor.opacity)
 
                 if actor.kind.isRoadsideSign {
-                    entry.node.eulerAngles = SCNVector3(0, Float(-viewModel.egoHeading), 0)
+                    // Roadside signs face straight toward the driver (+Z in car-centric space)
+                    entry.node.eulerAngles = SCNVector3(0, 0, 0)
                 } else {
-                    entry.node.eulerAngles = SCNVector3(0, Float(-actor.heading), 0)
+                    let relHeading = Angle.wrapPi(actor.heading - egoHeading)
+                    entry.node.eulerAngles = SCNVector3(0, Float(-relHeading), 0)
                 }
 
                 if actor.kind == .person {

@@ -2,12 +2,12 @@ import Foundation
 import CoreGraphics
 import simd
 
-/// Multi-object 3D tracker in ENU world coordinates with constant-velocity smoothing and coasting.
+/// Multi-object 3D tracker in ENU world coordinates with velocity deadband and heading stabilization
+/// so camera rotation jitter never causes tracked vehicles to slide or spin sideways.
 final class ActorTracker {
     private var nextID: Int = 1
     private(set) var tracks: [TrackedActor] = []
 
-    /// Maximum age (seconds unseen) before a track is dropped.
     private let maxUnseenRoadActor: Double = 1.25
     private let maxUnseenSign: Double = 4.5
 
@@ -22,7 +22,10 @@ final class ActorTracker {
         for i in tracks.indices {
             tracks[i].unseenSeconds += dt
             if !tracks[i].kind.isRoadsideSign {
-                tracks[i].positionENU += tracks[i].velocityENU * dt
+                // Only coast actors that have confirmed sustained motion (> 1.1 m/s)
+                if simd_length(tracks[i].velocityENU) > 1.1 {
+                    tracks[i].positionENU += tracks[i].velocityENU * dt
+                }
             }
         }
         tracks.removeAll { t in
@@ -38,7 +41,6 @@ final class ActorTracker {
         var unmatchedDetIndices = Set(detections.indices)
         var matchedTrackIndices = Set<Int>()
 
-        // Greedy nearest-neighbour gating in 3D ENU + class compatibility
         var pairs: [(trackIdx: Int, detIdx: Int, cost: Double)] = []
         for (tIdx, track) in tracks.enumerated() {
             for dIdx in unmatchedDetIndices {
@@ -64,23 +66,31 @@ final class ActorTracker {
             let prevPos = tracks[pair.trackIdx].positionENU
             let innov = cand.posENU - prevPos
 
-            // Alpha-beta filter in ENU
-            let alpha = tracks[pair.trackIdx].kind.isRoadsideSign ? 0.35 : 0.45
-            let beta = tracks[pair.trackIdx].kind.isRoadsideSign ? 0.0 : 0.22
+            let alpha = tracks[pair.trackIdx].kind.isRoadsideSign ? 0.30 : 0.38
+            let beta = tracks[pair.trackIdx].kind.isRoadsideSign ? 0.0 : 0.16
             tracks[pair.trackIdx].positionENU = prevPos + alpha * innov
+
             if !tracks[pair.trackIdx].kind.isRoadsideSign {
                 let instVel = innov / safeDt
-                let newVel = tracks[pair.trackIdx].velocityENU * (1.0 - beta) + instVel * beta
-                // Clamp implausible speeds
+                var newVel = tracks[pair.trackIdx].velocityENU * (1.0 - beta) + instVel * beta
                 let speed = simd_length(newVel)
-                tracks[pair.trackIdx].velocityENU = speed > 35.0 ? newVel * (35.0 / speed) : newVel
-                if speed > 0.75 && tracks[pair.trackIdx].ageFrames >= 2 {
-                    let motionHeading = atan2(tracks[pair.trackIdx].velocityENU.x,
-                                              tracks[pair.trackIdx].velocityENU.y)
+                if speed > 32.0 {
+                    newVel *= (32.0 / speed)
+                } else if speed < 0.65 {
+                    newVel *= 0.5
+                }
+                tracks[pair.trackIdx].velocityENU = newVel
+
+                // Only update vehicle/pedestrian orientation when moving steadily (> 2.0 m/s),
+                // preventing parked or slow vehicles from spinning when the ego car turns.
+                let minSpeedForHeading = (tracks[pair.trackIdx].kind == .person) ? 0.9 : 2.2
+                if speed > minSpeedForHeading && tracks[pair.trackIdx].ageFrames >= 3 {
+                    let motionHeading = atan2(newVel.x, newVel.y)
                     let diff = Angle.wrapPi(motionHeading - tracks[pair.trackIdx].heading)
-                    tracks[pair.trackIdx].heading = Angle.wrapPi(tracks[pair.trackIdx].heading + 0.35 * diff)
+                    tracks[pair.trackIdx].heading = Angle.wrapPi(tracks[pair.trackIdx].heading + 0.22 * diff)
                 }
             }
+
             tracks[pair.trackIdx].kind = cand.det.kind
             tracks[pair.trackIdx].confidence = cand.det.confidence
             tracks[pair.trackIdx].lastBox = cand.det.normalizedTopLeftBox
@@ -88,7 +98,6 @@ final class ActorTracker {
             tracks[pair.trackIdx].unseenSeconds = 0
         }
 
-        // Spawn new tracks for unmatched detections
         for dIdx in unmatchedDetIndices {
             let cand = detections[dIdx]
             let id = nextID
