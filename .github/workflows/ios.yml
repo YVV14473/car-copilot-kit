@@ -25,12 +25,17 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_16.2.app || sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
 
+      - name: Set up Python 3.11 for Core ML export
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Cache compiled Core ML YOLO11n detector
         id: cache-coreml
         uses: actions/cache@v4
         with:
           path: CarCopilotKit/Models/CopilotDetector.mlmodelc
-          key: coreml-yolo11n-v1
+          key: coreml-yolo11n-v2
 
       - name: Export & compile YOLO11n to Core ML (Neural Engine)
         if: steps.cache-coreml.outputs.cache-hit != 'true'
