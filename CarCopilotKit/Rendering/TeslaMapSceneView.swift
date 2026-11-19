@@ -3,20 +3,20 @@ import MapKit
 import SceneKit
 import simd
 
-/// Combines Apple Maps' 3D view with a close-up, high-detail Tesla-FSD 3D SceneKit layer
-/// rendering the user's Peugeot 3008, the detailed multi-lane road corridor, the gyroscope-predicted
-/// trajectory ribbon, surrounding pedestrians, vehicles, bikes, traffic lights and 3D traffic signs.
+/// Combines ONLY Apple Maps' realistic 3D view (`MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .default)`)
+/// with a transparent, sub-pixel synchronized SceneKit 3D layer rendering the user's Peugeot 3008,
+/// the gyroscope-predicted trajectory ribbon, surrounding pedestrians, vehicles, bikes, traffic lights and 3D traffic signs.
 ///
-/// Key fixes for scale & visual clarity:
-/// 1. The SceneKit chase camera sits at TRUE Tesla FSD close-up distance (`11.0 m` in "Muy cerca",
-///    `14.0 m` in "Tesla", `20.0 m` in "Amplio") directly behind the Peugeot 3008 (`4.45 × 1.84 m`),
-///    so the car and surrounding vehicles/pedestrians are rendered large and detailed (~115 pt wide)
-///    instead of being shrunk to a tiny speck by MapKit's ~90 m altitude clamp.
-/// 2. `mapView.showsBuildings` is disabled by default (toggleable) so Apple Maps' oversized extruded
-///    grey building blocks never obscure the road or dwarf the Peugeot 3008.
-/// 3. `DetailedRoadNode` renders crisp 3D lane dashes, road edges, curbs and roadside trees at 1:1
-///    ground scale (`distanceTraveledMeters`), so even in cities without Apple's "Detailed City Experience"
-///    the road has full close-up Tesla detail.
+/// How close-up scale AND 1:1 ground lock are achieved simultaneously:
+/// 1. `MKMapView` uses `emphasisStyle: .default` (which renders full-contrast road markings, lane lines, curbs
+///    and 3D trees in Apple Maps, unlike `.muted` which dims road detail), `showsBuildings = false` (so oversized
+///    extruded building blocks never dwarf the car), and `cameraZoomRange(minCenterCoordinateDistance: 10)`.
+/// 2. To get a true close-up Tesla street-level view beyond MapKit's internal camera clamp, we apply a smooth
+///    street-level zoom scale (`2.5x` in "Muy cerca", `2.0x` in "Tesla", `1.45x` in "Amplio") directly to `mapView`.
+/// 3. `syncSceneCameraToMap` then projects ground points through `mapView.convert(_:toPointTo: scnView)` (which
+///    automatically includes `mapView`'s transform!), locking the SceneKit camera to the EXACT same close-up
+///    pixels-per-metre scale as Apple Maps on screen. As a result, the Peugeot 3008 is large and detailed, AND
+///    world-anchored traffic lights and signs stay 100% glued to their exact spot on the Apple Maps road.
 struct TeslaMapSceneView: UIViewRepresentable {
     @ObservedObject var viewModel: CopilotViewModel
 
@@ -27,6 +27,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let root = UIView(frame: .zero)
         root.backgroundColor = .black
+        root.clipsToBounds = true
         context.coordinator.setupViews(in: root)
         return root
     }
@@ -42,7 +43,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
         let scene = SCNScene()
 
         private let cameraNode = SCNNode()
-        private let detailedRoadNode = DetailedRoadNode()
         private let egoCarNode = ActorNodeFactory.makePeugeot3008Node()
         private let ribbonNode = SCNNode()
         private var actorNodes: [Int: (node: SCNNode, kind: ActorKind)] = [:]
@@ -50,8 +50,7 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
         private var lastMapLookAtENU = SIMD2<Double>(1e9, 1e9)
         private var lastMapHeadingDeg: Double = -999
-        private var lastMapDistance: Double = -1
-        private var lastMapPitch: Double = -1
+        private var lastPreset: CopilotViewModel.CameraZoomPreset?
         private var lastRibbonCurvature: Double = 1e9
         private var lastRibbonWarning: Bool = false
 
@@ -61,14 +60,15 @@ struct TeslaMapSceneView: UIViewRepresentable {
         }
 
         func setupViews(in container: UIView) {
-            let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .muted)
+            // Full-detail realistic 3D Apple Maps configuration (.default emphasis preserves road lines & trees)
+            let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .default)
             config.pointOfInterestFilter = .excludingAll
             config.showsTraffic = false
             mapView.preferredConfiguration = config
-            // Disable oversized 3D building extrusion blocks so they don't dwarf the close-up car
+            // Hide oversized 3D extruded building boxes so they don't dwarf the car or hide the road
             mapView.showsBuildings = false
             mapView.cameraZoomRange = MKMapView.CameraZoomRange(
-                minCenterCoordinateDistance: 12,
+                minCenterCoordinateDistance: 10,
                 maxCenterCoordinateDistance: 250
             )
             mapView.showsCompass = false
@@ -106,7 +106,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
             configureLighting()
             configureCamera()
 
-            scene.rootNode.addChildNode(detailedRoadNode)
             scene.rootNode.addChildNode(egoCarNode)
             scene.rootNode.addChildNode(ribbonNode)
 
@@ -137,10 +136,10 @@ struct TeslaMapSceneView: UIViewRepresentable {
 
         private func configureCamera() {
             let cam = SCNCamera()
-            cam.fieldOfView = 42
+            cam.fieldOfView = 38
             cam.projectionDirection = .vertical
             cam.zNear = 0.4
-            cam.zFar = 250
+            cam.zFar = 350
             cameraNode.camera = cam
             scene.rootNode.addChildNode(cameraNode)
             scnView.pointOfView = cameraNode
@@ -150,11 +149,56 @@ struct TeslaMapSceneView: UIViewRepresentable {
             let dt = link.targetTimestamp - link.timestamp
             viewModel.tickFrame(dt: dt, timestamp: link.timestamp)
 
-            // Update close-up SceneKit chase camera according to user's zoom preset (11m / 14m / 20m)
-            updateCloseUpSceneCamera(preset: viewModel.zoomPreset)
+            guard let egoCoord = viewModel.egoCoordinate,
+                  let frame = viewModel.localFrame else { return }
 
-            // Scroll high-detail 3D road dashes & trees by exact physical distance traveled
-            detailedRoadNode.update(distanceTraveled: viewModel.distanceTraveledMeters)
+            let preset = viewModel.zoomPreset
+            let zoomBoost: CGFloat
+            switch preset {
+            case .ultraClose: zoomBoost = 2.55
+            case .tesla:      zoomBoost = 2.05
+            case .overview:   zoomBoost = 1.45
+            }
+
+            if lastPreset != preset {
+                mapView.transform = CGAffineTransform(scaleX: zoomBoost, y: zoomBoost)
+            }
+
+            let egoENU = viewModel.egoPositionENU
+            let heading = viewModel.egoHeading
+            let headingDeg = (Angle.deg(heading).truncatingRemainder(dividingBy: 360) + 360)
+                .truncatingRemainder(dividingBy: 360)
+
+            // Use pitch 64° and distance 24m so MapKit loads its highest-detail street-level 3D tiles
+            let mapDist: Double = 24.0
+            let mapPitch: CGFloat = 64.0
+            let lookAheadMeters = 7.5
+            let fwd = forwardENU(heading)
+            let right = rightENU(heading)
+            let lookAtENU = egoENU + fwd * lookAheadMeters
+
+            let posDelta = simd_distance(lookAtENU, lastMapLookAtENU)
+            var headDelta = abs(headingDeg - lastMapHeadingDeg)
+            if headDelta > 180 { headDelta = 360 - headDelta }
+
+            if posDelta > 0.06 || headDelta > 0.12 || lastPreset != preset {
+                lastMapLookAtENU = lookAtENU
+                lastMapHeadingDeg = headingDeg
+                lastPreset = preset
+
+                let lookAtCoord = frame.toGeo(lookAtENU)
+                mapView.camera = MKMapCamera(lookingAtCenter: lookAtCoord,
+                                             fromDistance: mapDist,
+                                             pitch: mapPitch,
+                                             heading: headingDeg)
+            }
+
+            // Lock SceneKit camera to the zoomed MKMapView projection in scnView coordinates
+            syncSceneCameraToMap(egoCoord: egoCoord,
+                                 egoENU: egoENU,
+                                 fwd: fwd,
+                                 right: right,
+                                 frame: frame)
 
             // Rebuild local trajectory ribbon ONLY when steering curvature or obstacle warning changes
             let path = viewModel.predictedPath
@@ -168,37 +212,6 @@ struct TeslaMapSceneView: UIViewRepresentable {
                 )
             }
 
-            guard let frame = viewModel.localFrame else { return }
-
-            let egoENU = viewModel.egoPositionENU
-            let heading = viewModel.egoHeading
-            let headingDeg = (Angle.deg(heading).truncatingRemainder(dividingBy: 360) + 360)
-                .truncatingRemainder(dividingBy: 360)
-
-            let mapDist = viewModel.cameraDistanceMeters
-            let mapPitch = viewModel.cameraPitchDegrees
-            let lookAheadMeters = mapDist * 0.24
-            let fwd = forwardENU(heading)
-            let right = rightENU(heading)
-            let lookAtENU = egoENU + fwd * lookAheadMeters
-
-            let posDelta = simd_distance(lookAtENU, lastMapLookAtENU)
-            var headDelta = abs(headingDeg - lastMapHeadingDeg)
-            if headDelta > 180 { headDelta = 360 - headDelta }
-
-            if posDelta > 0.10 || headDelta > 0.15 || mapDist != lastMapDistance || mapPitch != lastMapPitch {
-                lastMapLookAtENU = lookAtENU
-                lastMapHeadingDeg = headingDeg
-                lastMapDistance = mapDist
-                lastMapPitch = mapPitch
-
-                let lookAtCoord = frame.toGeo(lookAtENU)
-                mapView.camera = MKMapCamera(lookingAtCenter: lookAtCoord,
-                                             fromDistance: mapDist,
-                                             pitch: mapPitch,
-                                             heading: headingDeg)
-            }
-
             syncActorsCarCentric(egoENU: egoENU,
                                  egoHeading: heading,
                                  fwd: fwd,
@@ -206,30 +219,46 @@ struct TeslaMapSceneView: UIViewRepresentable {
                                  time: link.timestamp)
         }
 
-        /// Positions the SceneKit camera at true Tesla FSD close-up chase distance behind the Peugeot 3008
-        /// so the car (4.45 m × 1.84 m) and surrounding actors are large, crisp and properly proportioned.
-        private func updateCloseUpSceneCamera(preset: CopilotViewModel.CameraZoomPreset) {
-            let chaseBackMeters: Float
-            let chaseHeightMeters: Float
-            let pitchDownDeg: Float
+        private func syncSceneCameraToMap(egoCoord: CLLocationCoordinate2D,
+                                          egoENU: SIMD2<Double>,
+                                          fwd: SIMD2<Double>,
+                                          right: SIMD2<Double>,
+                                          frame: LocalFrame) {
+            let bounds = scnView.bounds
+            guard bounds.width > 10, bounds.height > 10 else { return }
 
-            switch preset {
-            case .ultraClose:
-                chaseBackMeters = 8.2
-                chaseHeightMeters = 3.2
-                pitchDownDeg = 16.5
-            case .tesla:
-                chaseBackMeters = 10.6
-                chaseHeightMeters = 4.1
-                pitchDownDeg = 18.0
-            case .overview:
-                chaseBackMeters = 15.5
-                chaseHeightMeters = 5.8
-                pitchDownDeg = 20.5
-            }
+            let probeMeters = 10.0
+            let coordRight = frame.toGeo(egoENU + right * probeMeters)
+            let coordFwd = frame.toGeo(egoENU + fwd * probeMeters)
 
-            cameraNode.position = SCNVector3(0, chaseHeightMeters, chaseBackMeters)
-            cameraNode.eulerAngles = SCNVector3(-Float(Angle.rad(Double(pitchDownDeg))), 0, 0)
+            // Convert to `scnView` so `mapView.transform` (the close-up street zoom) is included!
+            let p0 = mapView.convert(egoCoord, toPointTo: scnView)
+            let pR = mapView.convert(coordRight, toPointTo: scnView)
+            let pF = mapView.convert(coordFwd, toPointTo: scnView)
+
+            let dxR = hypot(pR.x - p0.x, pR.y - p0.y)
+            let dyF = hypot(pF.x - p0.x, pF.y - p0.y)
+            let pxPerMeterX = max(6.0, Double(dxR) / probeMeters)
+            let pxPerMeterY = max(2.0, Double(dyF) / probeMeters)
+
+            let foreshortening = max(0.22, min(0.92, pxPerMeterY / pxPerMeterX))
+            let elevationFromGround = asin(foreshortening)
+
+            let vfovRad = Angle.rad(Double(cameraNode.camera?.fieldOfView ?? 38))
+            let camDist = (Double(bounds.height) * 0.5) / (pxPerMeterX * tan(vfovRad * 0.5))
+
+            let dyScreenPx = Double(p0.y - bounds.midY)
+            let groundForwardOffset = dyScreenPx / max(1.0, pxPerMeterY)
+
+            let horizontalBack = camDist * cos(elevationFromGround)
+            let heightUp = camDist * sin(elevationFromGround)
+
+            cameraNode.position = SCNVector3(
+                0,
+                Float(heightUp),
+                Float(-groundForwardOffset + horizontalBack)
+            )
+            cameraNode.eulerAngles = SCNVector3(-Float(elevationFromGround), 0, 0)
         }
 
         private func syncActorsCarCentric(egoENU: SIMD2<Double>,

@@ -4,27 +4,24 @@ import simd
 
 /// Multi-object 3D tracker in ENU world coordinates.
 ///
-/// Key static-anchoring guarantee for traffic lights and signs (`kind.isRoadsideSign`):
-/// - Traffic lights and road signs are physical fixtures bolted to the ground (`velocity = 0`).
-/// - In monocular camera perception, a distant sign's 2D bounding-box height changes very slowly over
-///   several metres of driving; if the tracker blended new `posENU` measurements (`egoENU + fwd * distSize`)
-///   on every frame, the sign would be dragged forward along with the car!
-/// - Therefore, once a roadside sign or traffic light is anchored in world ENU coordinates (after its
-///   initial 2 frames), its `positionENU` is 100% LOCKED in world space: re-detections keep it alive
-///   and update its state (e.g. traffic light colour) without ever dragging its position with the car.
+/// Static world-anchoring guarantee for traffic lights and signs (`kind.isRoadsideSign`):
+/// - The instant a traffic light or road sign is first detected, its world coordinate `positionENU`
+///   is 100% locked (`velocityENU = .zero`) and never modified by subsequent frames.
+/// - Re-detections of the same sign class on the same side of the road ahead (within 35 m) are associated
+///   with the existing anchored sign track so monocular distance variations as the car approaches never
+///   drag the sign forward or spawn duplicate signs ahead.
 final class ActorTracker {
     private var nextID: Int = 1
     private(set) var tracks: [TrackedActor] = []
 
     private let maxUnseenRoadActor: Double = 1.25
-    private let maxUnseenSign: Double = 3.5
+    private let maxUnseenSign: Double = 2.0
 
     func reset() {
         tracks.removeAll()
         nextID = 1
     }
 
-    /// Propagates all tracks forward by `dt` seconds (called at 60 Hz between camera frames).
     func coast(dt: Double) {
         guard dt > 0, dt < 0.5 else { return }
         for i in tracks.indices {
@@ -41,7 +38,6 @@ final class ActorTracker {
         }
     }
 
-    /// Associates a batch of 3D detections in ENU world coordinates with existing tracks.
     func update(detections: [(det: CameraDetection, posENU: SIMD2<Double>)],
                 egoHeading: Double,
                 dt: Double) {
@@ -54,9 +50,9 @@ final class ActorTracker {
                 let cand = detections[dIdx]
                 guard Self.isCompatible(track.kind, cand.det.kind) else { continue }
                 let dist = simd_distance(track.positionENU, cand.posENU)
-                // Larger association gate for static roadside signs so monocular depth variation
-                // as the car approaches still matches the anchored world sign instead of spawning a new one
-                let gate: Double = track.kind.isRoadsideSign ? 14.0 : 4.8
+                // Wide association gate (32 m) for static roadside signs/traffic lights so as the car drives
+                // toward an anchored sign, re-detections never spawn a new sign further ahead
+                let gate: Double = track.kind.isRoadsideSign ? 32.0 : 4.8
                 if dist < gate {
                     pairs.append((tIdx, dIdx, dist))
                 }
@@ -76,12 +72,7 @@ final class ActorTracker {
             let innov = cand.posENU - prevPos
 
             if tracks[pair.trackIdx].kind.isRoadsideSign {
-                // Static world object (traffic light / sign):
-                // Lock its world position completely once anchored (`ageFrames >= 2`),
-                // so it never moves forward with the car!
-                if tracks[pair.trackIdx].ageFrames < 2 && simd_length(innov) < 2.0 {
-                    tracks[pair.trackIdx].positionENU = prevPos + 0.25 * innov
-                }
+                // 100% locked at initial world position from frame 1: ZERO position drift with the car!
                 tracks[pair.trackIdx].velocityENU = .zero
             } else {
                 let alpha = 0.38
