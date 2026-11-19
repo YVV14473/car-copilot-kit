@@ -28,24 +28,53 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         case demo3D = "Demo 3D"
     }
 
+    /// Close-up Tesla cockpit chase camera presets (1 SceneKit unit = 1 real metre).
     enum CameraZoomPreset: String, CaseIterable {
         case ultraClose = "Muy cerca"
         case tesla = "Tesla"
         case overview = "Amplio"
 
-        var distanceMeters: Double {
+        /// Distance of the SceneKit camera behind the Peugeot 3008 centre (metres).
+        var sceneChaseBackMeters: Double {
             switch self {
-            case .ultraClose: return 26
-            case .tesla: return 38
-            case .overview: return 55
+            case .ultraClose: return 7.6
+            case .tesla: return 10.0
+            case .overview: return 14.5
             }
         }
 
-        var pitchDegrees: Double {
+        /// Height of the SceneKit camera above the road (metres).
+        var sceneChaseHeightMeters: Double {
             switch self {
-            case .ultraClose: return 74
-            case .tesla: return 71
-            case .overview: return 65
+            case .ultraClose: return 2.65
+            case .tesla: return 3.45
+            case .overview: return 5.10
+            }
+        }
+
+        /// Look-ahead point on the road ahead of the Peugeot 3008 centre (metres).
+        var sceneLookAheadMeters: Double {
+            switch self {
+            case .ultraClose: return 6.5
+            case .tesla: return 8.5
+            case .overview: return 12.0
+            }
+        }
+
+        /// Apple Maps camera distance (metres) and pitch (degrees).
+        var mapDistanceMeters: Double {
+            switch self {
+            case .ultraClose: return 24
+            case .tesla: return 34
+            case .overview: return 54
+            }
+        }
+
+        var mapPitchDegrees: Double {
+            switch self {
+            case .ultraClose: return 62
+            case .tesla: return 60
+            case .overview: return 56
             }
         }
     }
@@ -65,6 +94,9 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         }
     }
     @Published var zoomPreset: CameraZoomPreset = .tesla
+    /// Defaults to false so Apple Maps' giant 30-40 m building extrusions don't dwarf the car;
+    /// toggleable anytime with 1 tap on the bottom bar.
+    @Published var show3DBuildings: Bool = false
     @Published var showCameraPiP: Bool = true
     @Published var speedKMH: Int = 0
     @Published var activeSpeedLimitKMH: Int = 50
@@ -127,10 +159,12 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
     var egoCoordinate: CLLocationCoordinate2D? { ekf.coordinate }
     var egoPositionENU: SIMD2<Double> { ekf.positionENU }
     var egoHeading: Double { ekf.heading }
-    var distanceTraveledMeters: Double { ekf.distanceTraveled }
     var localFrame: LocalFrame? { ekf.frame }
-    var cameraDistanceMeters: Double { zoomPreset.distanceMeters }
-    var cameraPitchDegrees: Double { zoomPreset.pitchDegrees }
+    var cameraDistanceMeters: Double { zoomPreset.mapDistanceMeters }
+    var cameraPitchDegrees: Double { zoomPreset.mapPitchDegrees }
+    var sceneChaseBackMeters: Double { zoomPreset.sceneChaseBackMeters }
+    var sceneChaseHeightMeters: Double { zoomPreset.sceneChaseHeightMeters }
+    var sceneLookAheadMeters: Double { zoomPreset.sceneLookAheadMeters }
 
     init() {
         UIApplication.shared.isIdleTimerDisabled = true
@@ -248,12 +282,12 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
 
         if mode == .demo3D {
             let (demoDets, limit) = demoSimulator.step(dt: clampedDt, ekf: ekf)
-            tracker.coast(dt: clampedDt)
+            tracker.coast(dt: clampedDt, egoPositionENU: ekf.positionENU, egoHeading: ekf.heading)
             tracker.update(detections: demoDets, egoHeading: ekf.heading, dt: clampedDt)
             pendingSpeedLimit.value = limit
             pending2DDetections.value = demoDets.map(\.det)
         } else {
-            tracker.coast(dt: clampedDt)
+            tracker.coast(dt: clampedDt, egoPositionENU: ekf.positionENU, egoHeading: ekf.heading)
             if let batch = pending3DDetections.value {
                 pending3DDetections.value = nil
                 tracker.update(detections: batch, egoHeading: ekf.heading, dt: clampedDt)
@@ -261,8 +295,6 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         }
 
         liveTrackedActors = tracker.tracks
-        // Use `calibrator.steeringYawRate` for the predicted path ribbon so turning/tilting the phone
-        // curves the blue Tesla trajectory ribbon and HUD steering wheel without spinning the 3D world!
         predictedPath = pathPredictor.predict(
             egoPosENU: ekf.positionENU,
             egoHeading: ekf.heading,
@@ -332,7 +364,7 @@ final class CopilotViewModel: ObservableObject, CameraServiceDelegate {
         let snap = perceptionSnapshot.value
         let proj = projector
         frameCounter += 1
-        let runSignOCRThisFrame = (frameCounter % 12 == 0)
+        let runSignOCRThisFrame = (frameCounter % 4 == 0)
 
         perceptionQueue.async { [weak self] in
             guard let self = self else { return }

@@ -44,7 +44,6 @@ final class CarCopilotKitTests: XCTestCase {
         }
         XCTAssertEqual(ekf.north, 10.0, accuracy: 0.15)
         XCTAssertEqual(ekf.east, 0.0, accuracy: 0.05)
-        XCTAssertEqual(ekf.distanceTraveled, 10.0, accuracy: 0.15)
 
         let gpsCoord = ekf.frame!.toGeo(SIMD2(0, 12.0))
         ekf.updateGPS(coordinate: gpsCoord, horizontalAccuracy: 3.0, speedMPS: 10.5, courseDeg: 0)
@@ -100,7 +99,7 @@ final class CarCopilotKitTests: XCTestCase {
         XCTAssertLessThan(pos!.y, 25.0)
     }
 
-    func testActorTrackerAssociatesAndLocksStaticTrafficLightsAndSigns() {
+    func testActorTrackerAssociatesAndKeepsSignsStationary() {
         let tracker = ActorTracker()
         let pedDet = CameraDetection(
             kind: .person,
@@ -108,23 +107,22 @@ final class CarCopilotKitTests: XCTestCase {
             normalizedTopLeftBox: CGRect(x: 0.5, y: 0.5, width: 0.05, height: 0.15)
         )
         tracker.update(detections: [(pedDet, SIMD2(2.0, 10.0))], egoHeading: 0, dt: 0.1)
+        XCTAssertEqual(tracker.tracks.count, 1)
+
         tracker.update(detections: [(pedDet, SIMD2(2.0, 10.5))], egoHeading: 0, dt: 0.1)
         XCTAssertEqual(tracker.tracks.count, 1)
         XCTAssertGreaterThan(tracker.tracks[0].velocityENU.y, 0.2)
 
-        // Traffic light anchored at (4.5, 30.0) must NOT drift forward even if re-detected with depth jitter
-        tracker.reset()
-        let tlDet = CameraDetection(
+        // Roadside traffic light anchored at North = 20 m must NEVER be pushed forward to North = 25 m
+        let lightDet = CameraDetection(
             kind: .trafficLight(.green),
-            confidence: 0.90,
+            confidence: 0.95,
             normalizedTopLeftBox: CGRect(x: 0.8, y: 0.3, width: 0.04, height: 0.09)
         )
-        tracker.update(detections: [(tlDet, SIMD2(4.5, 30.0))], egoHeading: 0, dt: 0.1)
-        tracker.update(detections: [(tlDet, SIMD2(4.5, 30.0))], egoHeading: 0, dt: 0.1)
-        // Re-detection with +6 m monocular depth drift as car moves forward: must stay locked at 30.0 m!
-        tracker.update(detections: [(tlDet, SIMD2(4.5, 36.0))], egoHeading: 0, dt: 0.1)
-        XCTAssertEqual(tracker.tracks.count, 1)
-        XCTAssertEqual(tracker.tracks[0].positionENU.y, 30.0, accuracy: 0.01)
-        XCTAssertEqual(simd_length(tracker.tracks[0].velocityENU), 0.0, accuracy: 1e-5)
+        tracker.update(detections: [(lightDet, SIMD2(4.0, 20.0))], egoHeading: 0, dt: 0.1)
+        tracker.update(detections: [(lightDet, SIMD2(4.0, 25.0))], egoHeading: 0, dt: 0.1)
+        let lightTrack = tracker.tracks.first { $0.kind.isRoadsideSign }!
+        XCTAssertEqual(lightTrack.positionENU.y, 20.0, accuracy: 0.01)
+        XCTAssertEqual(simd_length(lightTrack.velocityENU), 0.0, accuracy: 1e-6)
     }
 }

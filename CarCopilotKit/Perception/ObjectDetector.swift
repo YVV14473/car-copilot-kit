@@ -19,7 +19,7 @@ final class ObjectDetector {
         for name in candidateNames {
             if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
                 let config = MLModelConfiguration()
-                config.computeUnits = .all
+                config.computeUnits = .all // Neural Engine + GPU + CPU
                 if let mlModel = try? MLModel(contentsOf: url, configuration: config),
                    let vnModel = try? VNCoreMLModel(for: mlModel) {
                     vnModel.inputImageFeatureName = mlModel.modelDescription.inputDescriptionsByName.keys.first ?? "image"
@@ -43,13 +43,11 @@ final class ObjectDetector {
             try? handler.perform([req])
 
             if let observations = req.results as? [VNRecognizedObjectObservation] {
-                for obs in observations where obs.confidence >= 0.45 {
+                for obs in observations where obs.confidence >= 0.30 {
                     guard let topLabel = obs.labels.first,
                           let kind = Self.mapLabel(topLabel.identifier,
                                                    pixelBuffer: pixelBuffer,
                                                    visionBox: obs.boundingBox) else { continue }
-                    // Higher confidence gate for roadside signs/traffic lights to prevent false positives
-                    if kind.isRoadsideSign && obs.confidence < 0.55 { continue }
                     let topLeftBox = Self.visionToTopLeft(obs.boundingBox)
                     results.append(CameraDetection(
                         kind: kind,
@@ -59,11 +57,12 @@ final class ObjectDetector {
                 }
             }
         } else {
+            // Built-in Apple Vision pedestrian detector fallback
             let humanReq = VNDetectHumanRectanglesRequest()
             humanReq.upperBodyOnly = false
             let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
             try? handler.perform([humanReq])
-            for obs in (humanReq.results ?? []) where obs.confidence >= 0.50 {
+            for obs in (humanReq.results ?? []) where obs.confidence >= 0.4 {
                 results.append(CameraDetection(
                     kind: .person,
                     confidence: obs.confidence,
@@ -75,6 +74,7 @@ final class ObjectDetector {
         return results
     }
 
+    /// Converts Vision's bottom-left normalized rect to standard top-left normalized rect.
     static func visionToTopLeft(_ r: CGRect) -> CGRect {
         CGRect(x: r.minX,
                y: 1.0 - r.maxY,
@@ -108,6 +108,7 @@ final class ObjectDetector {
         }
     }
 
+    /// Samples upper vs lower third of a traffic-light crop to classify red / amber / green.
     private static func estimateTrafficLightColor(pixelBuffer: CVPixelBuffer,
                                                   visionBox: CGRect) -> TrafficLightState {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)

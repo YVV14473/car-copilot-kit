@@ -124,7 +124,7 @@ struct ContentView: View {
         .shadow(radius: 8)
     }
 
-    // MARK: - Bottom Bar (Mode switch, Demo City, Camera Zoom, Mount Calibration)
+    // MARK: - Bottom Bar (Mode switch, Demo City, Camera Zoom, 3D Buildings, Mount Calibration)
 
     private var bottomControls: some View {
         VStack(spacing: 10) {
@@ -144,14 +144,14 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Picker("Modo", selection: $vm.mode) {
                     ForEach(CopilotViewModel.DriveMode.allCases, id: \.self) { m in
                         Text(m.rawValue).tag(m)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 210)
+                .frame(maxWidth: 195)
 
                 Menu {
                     ForEach(CopilotViewModel.CameraZoomPreset.allCases, id: \.self) { preset in
@@ -168,19 +168,31 @@ struct ContentView: View {
                     }
                 } label: {
                     Label(vm.zoomPreset.rawValue, systemImage: "view.3d")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 12)
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(Color.white.opacity(0.14))
                         .clipShape(Capsule())
+                }
+
+                // Toggle 3D Building blocks on/off
+                Button {
+                    vm.show3DBuildings.toggle()
+                } label: {
+                    Image(systemName: vm.show3DBuildings ? "building.2.fill" : "building.2")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(vm.show3DBuildings ? .cyan : .white.opacity(0.75))
+                        .padding(9)
+                        .background(Color.white.opacity(0.14))
+                        .clipShape(Circle())
                 }
 
                 Button {
                     vm.calibrateMount()
                 } label: {
                     Label("Calibrar", systemImage: vm.isMountCalibrated ? "gyroscope" : "scope")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 12)
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(Color.cyan.opacity(0.24))
                         .clipShape(Capsule())
@@ -190,14 +202,14 @@ struct ContentView: View {
                     vm.showCameraPiP.toggle()
                 } label: {
                     Image(systemName: vm.showCameraPiP ? "video.fill" : "video.slash.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .padding(9)
                         .background(Color.white.opacity(0.14))
                         .clipShape(Circle())
                 }
             }
             .foregroundColor(.white)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 10)
             .background(.ultraThinMaterial)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))

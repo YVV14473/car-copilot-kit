@@ -5,11 +5,11 @@ import simd
 
 /// Built-in urban driving simulator for testing at home.
 ///
-/// Key guarantee for traffic lights and signs:
-/// - Both speed limit signs (every 55 m) and traffic lights (every 85 m) are placed at STRICTLY FIXED
-///   world meter milestones (`roadFwd * fixedMilestoneMeters + roadRight * 4.4`) along the avenue.
-/// - They NEVER move with `egoPos`; as the Peugeot 3008 drives forward along the avenue, they stay
-///   bolted to the sidewalk at their fixed world coordinates and pass smoothly behind the car!
+/// Key guarantee:
+/// - Traffic lights, speed-limit signs, STOP signs, and sidewalk pedestrians are placed at FIXED world
+///   coordinates along the avenue (zero `roadAnchor` addition!). As the Peugeot 3008 drives forward at
+///   40 km/h, the signs and traffic lights remain 100% still in their places on the street, approach
+///   the car, pass by the window, and disappear behind.
 final class DemoDriveSimulator {
     enum PresetCity: String, CaseIterable, Identifiable {
         case madrid = "Madrid (Castellana)"
@@ -63,82 +63,111 @@ final class DemoDriveSimulator {
 
         var out: [(det: CameraDetection, posENU: SIMD2<Double>)] = []
 
-        // 1) Lead car in centre lane
-        let leadFwd = 19.0 + 3.0 * sin(elapsed * 0.45)
+        // 1) Lead car driving in the same lane (slightly faster/slower oscillation)
+        let leadFwd = 15.0 + 2.5 * sin(elapsed * 0.45)
         out.append((
             CameraDetection(kind: .car, confidence: 0.95,
                             normalizedTopLeftBox: CGRect(x: 0.44, y: 0.48, width: 0.12, height: 0.14)),
             roadAnchor + roadFwd * leadFwd
         ))
 
-        // 2) Passing car in left lane (-3.5 m)
-        let leftCarFwd = 8.0 + fmod(elapsed * 3.5, 32.0)
-        out.append((
-            CameraDetection(kind: .car, confidence: 0.92,
-                            normalizedTopLeftBox: CGRect(x: 0.25, y: 0.50, width: 0.13, height: 0.14)),
-            roadAnchor + roadFwd * leftCarFwd - roadRight * 3.5
-        ))
-
-        // 3) Cyclist in right bike lane (+3.3 m)
-        let bikeFwd = 13.0 + 2.5 * cos(elapsed * 0.4)
-        out.append((
-            CameraDetection(kind: .bicycle, confidence: 0.89,
-                            normalizedTopLeftBox: CGRect(x: 0.68, y: 0.53, width: 0.06, height: 0.13)),
-            roadAnchor + roadFwd * bikeFwd + roadRight * 3.3
-        ))
-
-        // 4) Pedestrians walking along the sidewalks at realistic 1.35 m/s ground speed
-        // (anchored to world coordinates + 1.35 m/s * elapsed, NOT glued to car speed!)
-        let ped1Milestone = floor(egoAlongRoad / 30.0) * 30.0 + 18.0 + fmod(elapsed * 1.35, 14.0)
-        if ped1Milestone - egoAlongRoad > -3.0 && ped1Milestone - egoAlongRoad < 35.0 {
-            out.append((
-                CameraDetection(kind: .person, confidence: 0.93,
-                                normalizedTopLeftBox: CGRect(x: 0.78, y: 0.52, width: 0.05, height: 0.16)),
-                roadFwd * ped1Milestone + roadRight * 5.0
-            ))
-        }
-        let ped2Milestone = floor((egoAlongRoad + 15.0) / 30.0) * 30.0 + 8.0 + fmod(elapsed * 1.25, 14.0)
-        if ped2Milestone - egoAlongRoad > -3.0 && ped2Milestone - egoAlongRoad < 35.0 {
-            out.append((
-                CameraDetection(kind: .person, confidence: 0.90,
-                                normalizedTopLeftBox: CGRect(x: 0.16, y: 0.52, width: 0.05, height: 0.15)),
-                roadFwd * ped2Milestone - roadRight * 5.2
-            ))
+        // 2) Oncoming / passing car in left lane (-3.4 m) driving at 8 m/s (slower than ego -> ego overtakes it)
+        let leftBlockBase = floor(egoAlongRoad / 45.0) * 45.0
+        for offset in [0.0, 45.0] {
+            let carWorldAlong = leftBlockBase + offset + fmod(elapsed * 7.5, 45.0)
+            let relFwd = carWorldAlong - egoAlongRoad
+            if relFwd > -4.0 && relFwd < 42.0 {
+                out.append((
+                    CameraDetection(kind: .car, confidence: 0.92,
+                                    normalizedTopLeftBox: CGRect(x: 0.25, y: 0.50, width: 0.13, height: 0.14)),
+                    roadFwd * carWorldAlong - roadRight * 3.4
+                ))
+            }
         }
 
-        // 5) Truck in right lane (+3.6 m)
-        let truckFwd = 28.0 + 2.5 * sin(elapsed * 0.3)
-        out.append((
-            CameraDetection(kind: .truck, confidence: 0.88,
-                            normalizedTopLeftBox: CGRect(x: 0.58, y: 0.42, width: 0.12, height: 0.17)),
-            roadAnchor + roadFwd * truckFwd + roadRight * 3.6
-        ))
+        // 3) Truck in right lane (+3.5 m) driving at 8.5 m/s (ego slowly overtakes it)
+        let truckBlockBase = floor(egoAlongRoad / 70.0) * 70.0
+        for offset in [0.0, 70.0] {
+            let truckWorldAlong = truckBlockBase + offset + 22.0 + fmod(elapsed * 8.2, 70.0)
+            let relFwd = truckWorldAlong - egoAlongRoad
+            if relFwd > -5.0 && relFwd < 48.0 {
+                out.append((
+                    CameraDetection(kind: .truck, confidence: 0.88,
+                                    normalizedTopLeftBox: CGRect(x: 0.58, y: 0.42, width: 0.12, height: 0.17)),
+                    roadFwd * truckWorldAlong + roadRight * 3.5
+                ))
+            }
+        }
 
-        // 6) STRICTLY FIXED world-coordinate speed limit signs every 55 m along the avenue
-        let activeLimit = 50
+        // 4) Cyclist in right bike lane (+3.1 m) pedaling at 4.5 m/s in fixed world coordinates
+        let bikeBase = floor(egoAlongRoad / 50.0) * 50.0
+        for offset in [0.0, 50.0] {
+            let bikeWorldAlong = bikeBase + offset + 12.0 + fmod(elapsed * 4.5, 50.0)
+            let relFwd = bikeWorldAlong - egoAlongRoad
+            if relFwd > -4.0 && relFwd < 38.0 {
+                out.append((
+                    CameraDetection(kind: .bicycle, confidence: 0.89,
+                                    normalizedTopLeftBox: CGRect(x: 0.68, y: 0.53, width: 0.06, height: 0.13)),
+                    roadFwd * bikeWorldAlong + roadRight * 3.1
+                ))
+            }
+        }
+
+        // 5) Pedestrians walking on sidewalks (+4.8 m and -5.0 m) at real walking speed (1.3 m/s) in world space
+        let pedBase = floor(egoAlongRoad / 32.0) * 32.0
+        for (idx, offset) in [0.0, 32.0, 64.0].enumerated() {
+            let pedRightWorld = pedBase + offset + 8.0 + fmod(elapsed * 1.3, 32.0)
+            let relR = pedRightWorld - egoAlongRoad
+            if relR > -4.0 && relR < 35.0 {
+                out.append((
+                    CameraDetection(kind: .person, confidence: 0.93,
+                                    normalizedTopLeftBox: CGRect(x: 0.78, y: 0.52, width: 0.05, height: 0.16)),
+                    roadFwd * pedRightWorld + roadRight * 4.8
+                ))
+            }
+
+            let pedLeftWorld = pedBase + offset + 20.0 - fmod(elapsed * 1.2 + Double(idx) * 5.0, 32.0)
+            let relL = pedLeftWorld - egoAlongRoad
+            if relL > -4.0 && relL < 35.0 {
+                out.append((
+                    CameraDetection(kind: .person, confidence: 0.90,
+                                    normalizedTopLeftBox: CGRect(x: 0.16, y: 0.52, width: 0.05, height: 0.15)),
+                    roadFwd * pedLeftWorld - roadRight * 5.0
+                ))
+            }
+        }
+
+        // 6) Completely STATIC roadside speed limit signs every 55 m along the avenue
         let signSpacing = 55.0
-        let nextSignIdx = ceil((egoAlongRoad - 2.0) / signSpacing)
-        let signWorldMeters = max(1.0, nextSignIdx) * signSpacing
-        let signRelDist = signWorldMeters - egoAlongRoad
-        if signRelDist > -2.0 && signRelDist < 42.0 {
-            out.append((
-                CameraDetection(kind: .speedLimit(activeLimit), confidence: 0.96,
-                                normalizedTopLeftBox: CGRect(x: 0.82, y: 0.36, width: 0.06, height: 0.09)),
-                roadFwd * signWorldMeters + roadRight * 4.5
-            ))
+        let firstSignIdx = Int(floor((egoAlongRoad - 5.0) / signSpacing)) + 1
+        var activeLimit = 50
+        for k in firstSignIdx...(firstSignIdx + 1) {
+            let signWorldAlong = Double(k) * signSpacing
+            let relFwd = signWorldAlong - egoAlongRoad
+            let limitValue = (k % 2 == 0) ? 50 : 30
+            if k == firstSignIdx { activeLimit = limitValue }
+            if relFwd > -4.0 && relFwd < 42.0 {
+                out.append((
+                    CameraDetection(kind: .speedLimit(limitValue), confidence: 0.96,
+                                    normalizedTopLeftBox: CGRect(x: 0.82, y: 0.36, width: 0.06, height: 0.09)),
+                    roadFwd * signWorldAlong + roadRight * 4.1
+                ))
+            }
         }
 
-        // 7) STRICTLY FIXED world-coordinate traffic lights every 85 m along the avenue
-        let tlSpacing = 85.0
-        let nextTLIdx = ceil((egoAlongRoad - 2.0) / tlSpacing)
-        let tlWorldMeters = max(1.0, nextTLIdx) * tlSpacing
-        let tlRelDist = tlWorldMeters - egoAlongRoad
-        if tlRelDist > -2.0 && tlRelDist < 46.0 {
-            out.append((
-                CameraDetection(kind: .trafficLight(.green), confidence: 0.94,
-                                normalizedTopLeftBox: CGRect(x: 0.76, y: 0.28, width: 0.04, height: 0.09)),
-                roadFwd * tlWorldMeters + roadRight * 4.7
-            ))
+        // 7) Completely STATIC traffic lights at intersections every 65 m along the avenue
+        let lightSpacing = 65.0
+        let firstLightIdx = Int(floor((egoAlongRoad - 5.0) / lightSpacing)) + 1
+        for k in firstLightIdx...(firstLightIdx + 1) {
+            let lightWorldAlong = Double(k) * lightSpacing + 25.0
+            let relFwd = lightWorldAlong - egoAlongRoad
+            if relFwd > -4.0 && relFwd < 45.0 {
+                out.append((
+                    CameraDetection(kind: .trafficLight(.green), confidence: 0.94,
+                                    normalizedTopLeftBox: CGRect(x: 0.76, y: 0.28, width: 0.04, height: 0.09)),
+                    roadFwd * lightWorldAlong + roadRight * 4.3
+                ))
+            }
         }
 
         return (out, activeLimit)
