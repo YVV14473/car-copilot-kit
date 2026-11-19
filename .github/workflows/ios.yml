@@ -1,0 +1,98 @@
+name: Build iOS App & IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build, Test & Package Unsigned IPA (iPhone 14 Pro)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app || sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+
+      - name: Cache compiled Core ML YOLO11n detector
+        id: cache-coreml
+        uses: actions/cache@v4
+        with:
+          path: CarCopilotKit/Models/CopilotDetector.mlmodelc
+          key: coreml-yolo11n-v1
+
+      - name: Export & compile YOLO11n to Core ML (Neural Engine)
+        if: steps.cache-coreml.outputs.cache-hit != 'true'
+        run: |
+          chmod +x Tools/export_model.sh
+          ./Tools/export_model.sh
+
+      - name: Install XcodeGen & generate Xcode project
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Run Unit Tests on iOS Simulator
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if 'iOS' in runtime:
+                  for d in devs:
+                      if 'iPhone' in d['name'] and d.get('isAvailable'):
+                          print(d['udid']); sys.exit(0)
+          ")
+          echo "Testing on Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project CarCopilotKit.xcodeproj \
+            -scheme CarCopilotKit \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO
+
+      - name: Build Release App for iPhone (arm64, unsigned for Sideloadly/AltStore)
+        run: |
+          xcodebuild build \
+            -project CarCopilotKit.xcodeproj \
+            -scheme CarCopilotKit \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO
+
+      - name: Package CarCopilotKit-unsigned.ipa
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/CarCopilotKit.app"
+          ls -la "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../../CarCopilotKit-unsigned.ipa Payload
+          cd ../..
+          ls -lh CarCopilotKit-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarCopilotKit-unsigned-ipa
+          path: CarCopilotKit-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
