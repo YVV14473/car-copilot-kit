@@ -24,6 +24,7 @@ jobs:
         run: |
           xcode-select -p
           xcodebuild -version
+          xcodebuild -version -sdk iphonesimulator
 
       - name: Set up Python 3.11 for Core ML export
         uses: actions/setup-python@v5
@@ -49,22 +50,6 @@ jobs:
             brew install xcodegen
           fi
           xcodegen generate
-
-      - name: Run Unit Tests on iOS Simulator
-        run: |
-          SIM_ID=$(xcodebuild -project CarCopilotKit.xcodeproj -scheme CarCopilotKit -showdestinations 2>/dev/null \
-            | grep "platform:iOS Simulator" \
-            | grep "name:iPhone" \
-            | grep -v "placeholder" \
-            | head -n 1 \
-            | sed -E 's/.*id:([^, }]+).*/\1/')
-          echo "Selected compatible iPhone Simulator ID: $SIM_ID"
-          xcodebuild test \
-            -project CarCopilotKit.xcodeproj \
-            -scheme CarCopilotKit \
-            -destination "platform=iOS Simulator,id=$SIM_ID" \
-            CODE_SIGNING_ALLOWED=NO \
-            COMPILER_INDEX_STORE_ENABLE=NO
 
       - name: Build Release App for iPhone (arm64, unsigned for Sideloadly/AltStore)
         run: |
@@ -98,3 +83,39 @@ jobs:
           path: CarCopilotKit-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Run Unit Tests on iOS Simulator
+        run: |
+          SDK_VER=$(xcodebuild -version -sdk iphonesimulator PlatformVersion)
+          echo "Active iphonesimulator SDK PlatformVersion: $SDK_VER"
+          SIM_UDID=$(SDK_VER="$SDK_VER" xcrun simctl list devices available -j | python3 -c "
+          import json, os, sys
+          sdk = os.environ.get('SDK_VER', '18.5').replace('.', '-')
+          major = sdk.split('-')[0]
+          data = json.load(sys.stdin)['devices']
+          # 1) Exact SDK runtime match (e.g. iOS-18-5)
+          for runtime, devs in sorted(data.items()):
+              if f'iOS-{sdk}' in runtime:
+                  for d in devs:
+                      if 'iPhone' in d['name'] and d.get('isAvailable'):
+                          print(d['udid']); sys.exit(0)
+          # 2) Same major iOS version match (e.g. iOS-18-*)
+          for runtime, devs in sorted(data.items()):
+              if f'iOS-{major}-' in runtime:
+                  for d in devs:
+                      if 'iPhone' in d['name'] and d.get('isAvailable'):
+                          print(d['udid']); sys.exit(0)
+          # 3) Fallback to first available iPhone simulator
+          for runtime, devs in sorted(data.items()):
+              if 'iOS' in runtime:
+                  for d in devs:
+                      if 'iPhone' in d['name'] and d.get('isAvailable'):
+                          print(d['udid']); sys.exit(0)
+          ")
+          echo "Testing on Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project CarCopilotKit.xcodeproj \
+            -scheme CarCopilotKit \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO
