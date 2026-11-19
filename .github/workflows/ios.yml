@@ -20,9 +20,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
+      - name: Show active Xcode version
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app || sudo xcode-select -s /Applications/Xcode.app
+          xcode-select -p
           xcodebuild -version
 
       - name: Set up Python 3.11 for Core ML export
@@ -52,20 +52,17 @@ jobs:
 
       - name: Run Unit Tests on iOS Simulator
         run: |
-          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)['devices']
-          for runtime, devs in sorted(data.items(), reverse=True):
-              if 'iOS' in runtime:
-                  for d in devs:
-                      if 'iPhone' in d['name'] and d.get('isAvailable'):
-                          print(d['udid']); sys.exit(0)
-          ")
-          echo "Testing on Simulator UDID: $SIM_UDID"
+          SIM_ID=$(xcodebuild -project CarCopilotKit.xcodeproj -scheme CarCopilotKit -showdestinations 2>/dev/null \
+            | grep "platform:iOS Simulator" \
+            | grep "name:iPhone" \
+            | grep -v "placeholder" \
+            | head -n 1 \
+            | sed -E 's/.*id:([^, }]+).*/\1/')
+          echo "Selected compatible iPhone Simulator ID: $SIM_ID"
           xcodebuild test \
             -project CarCopilotKit.xcodeproj \
             -scheme CarCopilotKit \
-            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
             CODE_SIGNING_ALLOWED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO
 
